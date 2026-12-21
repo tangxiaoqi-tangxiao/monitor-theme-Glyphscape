@@ -8,7 +8,6 @@ pnpm-debug.log*
 lerna-debug.log*
 
 node_modules
-dist
 dist-ssr
 *.local
 
@@ -29,6 +28,8 @@ dist-ssr
 /STATUS.md
 /.claude/
 
-# Packed theme
-/theme.tar.gz
-/theme.tar.gz.sha256
+# 展示截图仅本地保留，不进版本库
+/screenshots/
+
+# 构建与打包产物统一在 output/ 中（output/dist 与 output/theme）
+/output/

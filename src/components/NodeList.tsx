@@ -186,7 +186,7 @@ export function NodeList({ nodes, groups, ungrouped, group, shown, counts, filte
 
       {nodes.length === 0 ? (
         <div className="py-10">
-          <EmptyState icon={ServerIcon} title="还没有节点">在 hub 后台添加节点并装好 agent，节点上报后会出现在这里。</EmptyState>
+          <EmptyState icon={ServerIcon} title="还没有节点">在 Komari 后台添加节点并装好 Agent，节点上报后会出现在这里。</EmptyState>
         </div>
       ) : shown.length === 0 ? (
         <div className="py-10">

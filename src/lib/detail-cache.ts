@@ -1,4 +1,5 @@
-import { history, Unwanted } from "@/lib/api"
+import { rpcHistory, Unwanted, type HistoryRank } from "@/lib/api"
+import { parseTime } from "@/lib/format"
 
 export type DetailPoint = {
   ts: number
@@ -36,7 +37,7 @@ export type DetailHistory = {
 export type DetailTabKey = "resources" | "latency"
 
 export type LoadedDetail = {
-  node: number
+  node: string
   hours: number
   attempt: number
   history: DetailHistory
@@ -55,7 +56,7 @@ type InflightEntry = {
 }
 const INFLIGHT = new Map<string, InflightEntry>()
 
-const cacheKey = (nodeId: number, tab: DetailTabKey, hours: number) => `${nodeId}:${tab}:${hours}`
+const cacheKey = (nodeId: string, tab: DetailTabKey, hours: number) => `${nodeId}:${tab}:${hours}`
 
 export function estimateDetailPoints(tab: DetailTabKey, hours: number, measuredWidth?: number): number {
   const vw = typeof innerWidth === "number" ? innerWidth : 1280
@@ -66,11 +67,11 @@ export function estimateDetailPoints(tab: DetailTabKey, hours: number, measuredW
 }
 
 /** Pure side-effect-free lookup safe to call during render (does not touch LRU order). */
-export function peekHistoryCache(nodeId: number, tab: DetailTabKey, hours: number): LoadedDetail | undefined {
+export function peekHistoryCache(nodeId: string, tab: DetailTabKey, hours: number): LoadedDetail | undefined {
   return HISTORY_CACHE.get(cacheKey(nodeId, tab, hours))
 }
 
-export function readHistoryCache(nodeId: number, tab: DetailTabKey, hours: number): LoadedDetail | undefined {
+export function readHistoryCache(nodeId: string, tab: DetailTabKey, hours: number): LoadedDetail | undefined {
   const key = cacheKey(nodeId, tab, hours)
   const hit = HISTORY_CACHE.get(key)
   if (!hit) return undefined
@@ -90,13 +91,127 @@ export function writeHistoryCache(tab: DetailTabKey, entry: LoadedDetail) {
   }
 }
 
+// ---- Komari records → the chart rows this theme draws ---------------------
+
+type RawPingRecord = { task_id?: number; time?: string; value?: number; client?: string }
+type RawPingTask = { id?: number; name?: string; loss?: number }
+type PingAnswer = { records?: RawPingRecord[]; tasks?: RawPingTask[] }
+
+type RawLoadRecord = {
+  time?: string
+  cpu?: number
+  ram?: number
+  swap?: number
+  disk?: number
+  net_in?: number
+  net_out?: number
+  process?: number
+  connections?: number
+  connections_udp?: number
+}
+type LoadAnswer = { records?: Record<string, RawLoadRecord[]> | RawLoadRecord[]; from?: string; to?: string }
+
+const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0)
+const ms = (t: string | undefined): number | null => {
+  if (!t) return null
+  const v = parseTime(t)
+  return Number.isFinite(v) ? v : null
+}
+
+function medianStep(times: number[], fallback: number): number {
+  const unique = [...new Set(times)].sort((a, b) => a - b)
+  if (unique.length < 2) return fallback
+  const gaps: number[] = []
+  for (let i = 1; i < unique.length; i++) {
+    const gap = (unique[i] - unique[i - 1]) / 1000
+    if (gap > 0) gaps.push(gap)
+  }
+  if (!gaps.length) return fallback
+  gaps.sort((a, b) => a - b)
+  return Math.max(1, Math.round(gaps[gaps.length >> 1]))
+}
+
+export function parsePingHistory(answer: PingAnswer | null | undefined): DetailHistory {
+  const tasks = Array.isArray(answer?.tasks) ? answer.tasks : []
+  const probes: Record<string, string> = {}
+  const loss: Record<string, number> = {}
+  for (const t of tasks) {
+    if (typeof t.id !== "number") continue
+    probes[t.id] = t.name || `探测 ${t.id}`
+    loss[t.id] = typeof t.loss === "number" && Number.isFinite(t.loss) ? t.loss : 0
+  }
+  const ping: DetailPingPoint[] = []
+  for (const r of answer?.records ?? []) {
+    if (typeof r.task_id !== "number") continue
+    const at = ms(r.time)
+    if (at === null) continue
+    const value = typeof r.value === "number" && Number.isFinite(r.value) ? r.value : -1
+    ping.push({ task_id: r.task_id, ts: at / 1000, latency: value < 0 ? null : value })
+  }
+  ping.sort((a, b) => a.ts - b.ts)
+  return { metrics: [], ping, probes, loss, step: medianStep(ping.map((p) => p.ts * 1000), 60) }
+}
+
+export function parseLoadHistory(answer: LoadAnswer | null | undefined, nodeId: string): DetailHistory {
+  const raw = answer?.records
+  const records = Array.isArray(raw) ? raw : raw && Array.isArray(raw[nodeId]) ? raw[nodeId] : []
+  const metrics: DetailPoint[] = []
+  for (const r of records) {
+    const at = ms(r.time)
+    if (at === null) continue
+    const connections = num(r.connections)
+    const udp = num(r.connections_udp)
+    metrics.push({
+      ts: at / 1000,
+      cpu: num(r.cpu),
+      mem_used: num(r.ram),
+      swap_used: num(r.swap),
+      disk_used: num(r.disk),
+      net_rx: num(r.net_in),
+      net_tx: num(r.net_out),
+      tcp: Math.max(0, connections - udp),
+      udp,
+      procs: num(r.process),
+    })
+  }
+  metrics.sort((a, b) => a.ts - b.ts)
+  return { metrics, ping: [], probes: {}, step: medianStep(metrics.map((m) => m.ts * 1000), 60) }
+}
+
+/**
+ * Fetches a node's Komari history for one tab and window through
+ * `common:getRecords`, which downsamples to `points` per series server-side.
+ * Resources use load records; latency uses ping records and their task summary.
+ */
+export function requestDetailHistory(
+  nodeId: string,
+  tab: DetailTabKey,
+  hours: number,
+  points: number,
+  opts: { rank?: HistoryRank; wanted?: () => boolean } = {},
+): Promise<DetailHistory> {
+  const h = Math.max(1, Math.round(hours))
+  if (tab === "latency") {
+    return rpcHistory<PingAnswer>(
+      "common:getRecords",
+      { type: "ping", uuid: nodeId, hours: h, maxCount: Math.min(4000, Math.max(60, points * 3)) },
+      opts,
+    ).then(parsePingHistory)
+  }
+  return rpcHistory<LoadAnswer>(
+    "common:getRecords",
+    { type: "load", uuid: nodeId, hours: h, maxCount: Math.min(4000, Math.max(60, points * 2)) },
+    opts,
+  ).then((answer) => parseLoadHistory(answer, nodeId))
+}
+
 /**
  * Fetches or attaches to an in-flight history query for `(nodeId, tab, hours)`.
  * Callers receive a `release()` callback; if every caller releases before the
  * queue starts the request, `history()` drops it with `Unwanted`.
  */
 export function acquireDetailHistory(
-  nodeId: number,
+  nodeId: string,
   tab: DetailTabKey,
   hours: number,
   measuredWidth?: number,
@@ -107,15 +222,14 @@ export function acquireDetailHistory(
     entry.refs++
   } else {
     const points = estimateDetailPoints(tab, hours, measuredWidth)
-    const series = tab === "latency" ? "ping" : "metrics"
     const created: InflightEntry = {
       refs: 1,
       promise: Promise.resolve(EMPTY_HISTORY),
     }
-    created.promise = history<DetailHistory>(
-      `/nodes/${nodeId}/metrics?hours=${hours}&points=${points}&series=${series}`,
-      { rank: "high", wanted: () => created.refs > 0 },
-    )
+    created.promise = requestDetailHistory(nodeId, tab, hours, points, {
+      rank: "high",
+      wanted: () => created.refs > 0,
+    })
       .then((answer) => {
         writeHistoryCache(tab, { node: nodeId, hours, attempt: 0, history: answer, failed: "", at: Date.now() })
         return answer
@@ -138,11 +252,8 @@ export function acquireDetailHistory(
   }
 }
 
-/**
- * Warms the cache for `(nodeId, tab, hours)` ahead of navigation or tab switch.
- * Returns a cancellation function that drops queued-but-unstarted prefetches.
- */
-export function prefetchDetailHistory(nodeId: number, tab: DetailTabKey = "resources", hours = 6): () => void {
+/** Warms the cache for `(nodeId, tab, hours)` ahead of navigation or tab switch. */
+export function prefetchDetailHistory(nodeId: string, tab: DetailTabKey = "resources", hours = 6): () => void {
   const hit = HISTORY_CACHE.get(cacheKey(nodeId, tab, hours))
   const every = Math.max(60, hit?.history.step ?? 60) * 1_000
   if (hit && Date.now() - hit.at < every) return () => {}
@@ -168,7 +279,7 @@ function ensureScrollCancel() {
   addEventListener("scroll", () => cancelIntentPrefetch(), { passive: true, capture: true })
 }
 
-export function cancelIntentPrefetch(id?: number, tab?: DetailTabKey, hours?: number) {
+export function cancelIntentPrefetch(id?: string, tab?: DetailTabKey, hours?: number) {
   if (id !== undefined && tab !== undefined) {
     if (hours !== undefined ? dwellKey !== `${id}:${tab}:${hours}` : !dwellKey.startsWith(`${id}:${tab}:`)) return
   }
@@ -179,7 +290,7 @@ export function cancelIntentPrefetch(id?: number, tab?: DetailTabKey, hours?: nu
   dwellKey = ""
 }
 
-export function onIntentEnter(pointerType: string, id: number, tab: DetailTabKey = "resources", hours = 6) {
+export function onIntentEnter(pointerType: string, id: string, tab: DetailTabKey = "resources", hours = 6) {
   if (pointerType !== "mouse") return
   ensureScrollCancel()
   const key = `${id}:${tab}:${hours}`
@@ -192,7 +303,7 @@ export function onIntentEnter(pointerType: string, id: number, tab: DetailTabKey
   }, 160)
 }
 
-export function onIntentDown(pointerType: string, button: number, id: number, tab: DetailTabKey = "resources", hours = 6) {
+export function onIntentDown(pointerType: string, button: number, id: string, tab: DetailTabKey = "resources", hours = 6) {
   if (pointerType !== "mouse" || button !== 0) return
   clearTimeout(dwellTimer)
   dwellTimer = undefined

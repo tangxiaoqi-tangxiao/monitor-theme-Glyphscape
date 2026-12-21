@@ -98,6 +98,17 @@ export function pct(figure: string | number): string {
   return `${figure}\u00a0%`
 }
 
+/**
+ * Parses an RFC3339 timestamp from Komari. Go serialises time.Time with up to
+ * nanosecond precision; browsers that only accept milliseconds would reject
+ * more than three fraction digits, so the rest are clipped (sub-millisecond
+ * precision is irrelevant here).
+ */
+export function parseTime(value: string | null | undefined): number {
+  if (!value) return NaN
+  return Date.parse(value.replace(/(\.\d{3})\d+/, "$1"))
+}
+
 export function uptime(seconds: number): string {
   if (!seconds) return "—"
   const d = Math.floor(seconds / 86400)
@@ -153,17 +164,21 @@ export function money(amount: number, currency: string): string {
   }
 }
 
-// Hub 1.3.0 and earlier store only these names; later hubs store any other
-// length as `<n>m`.
-const NAMED_CYCLES: Record<string, number> = { monthly: 1, quarterly: 3, semiannual: 6, yearly: 12, biennial: 24, triennial: 36 }
-const CYCLE_WORDS: Record<number, string> = { 1: "月付", 3: "季付", 6: "半年付", 12: "年付" }
+// Kept for labels whose currency has no known ISO code (Komari lets operators
+// type a symbol or a code; cost.ts normalises what it can).
+const NAMED_CYCLES: Record<number, string> = { 1: "月付", 3: "季付", 6: "半年付", 12: "年付", 24: "两年付", 36: "三年付", 60: "五年付" }
 
-/** How a billing cycle reads: 月付, 5 年付, 18 个月付, 一次性. */
-export function cycle(billing: string): string {
-  if (billing === "once") return "一次性"
-  const months = NAMED_CYCLES[billing] ?? Number(/^(\d+)m$/.exec(billing)?.[1])
-  if (!months) return billing
-  return CYCLE_WORDS[months] ?? (months % 12 ? `${months} 个月付` : `${months / 12} 年付`)
+/** How a Komari billing cycle (days) reads: 月付, 季付, 年付, 60 天, 一次性. */
+export function cycle(days: number): string {
+  if (days === -1) return "一次性"
+  if (days >= 27 && days <= 32) return NAMED_CYCLES[1]
+  if (days >= 87 && days <= 95) return NAMED_CYCLES[3]
+  if (days >= 175 && days <= 185) return NAMED_CYCLES[6]
+  if (days >= 360 && days <= 370) return NAMED_CYCLES[12]
+  if (days >= 720 && days <= 750) return NAMED_CYCLES[24]
+  if (days >= 1080 && days <= 1150) return NAMED_CYCLES[36]
+  if (days >= 1800 && days <= 1850) return NAMED_CYCLES[60]
+  return Number.isFinite(days) && days > 0 ? `${Math.round(days)} 天` : "一次性"
 }
 
 // Built once: a clock is printed for every tick and every hovered bucket, and an

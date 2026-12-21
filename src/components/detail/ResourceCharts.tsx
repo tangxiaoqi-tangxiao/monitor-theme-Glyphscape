@@ -128,8 +128,13 @@ type Draw = {
 /** The time axis and dash decision a panel draws with: the full-width ones for a last panel that spans. */
 const across = (d: Draw, last: boolean) => (last && d.wide ? d.wide : d)
 
-/** Whether `d`'s last panel spans both columns: the grid widens a last panel in an even place (see `RESOURCE_GRID`). */
-const lastSpans = (d: Draw) => d.wide !== null && ((d.availability ? 1 : 0) + 4 + (d.has.counts ? 1 : 0)) % 2 === 0
+/**
+ * Whether a last panel spans both columns: `连接与进程` always fills the row
+ * below when present (a Komari history may carry no uptime strip before the
+ * four resource panels, leaving it fifth and otherwise alone in the left
+ * column); without it the last panel spans only when it lands in an even place.
+ */
+const lastSpans = (d: Draw) => d.wide !== null && (d.has.counts || ((d.availability ? 1 : 0) + 4) % 2 === 0)
 
 /**
  * The window as one strip, left to right: green where the node was reporting
@@ -363,6 +368,7 @@ const CountsPanel = memo(function CountsPanel({ d }: { d: Draw }) {
         { label: "进程", color: "var(--color-ink)", dash: procs },
       ]}
       readout={readout}
+      className="lg:col-span-2"
     >
       <Plot rows={d.rows} time={time} value={value} series={series} sync={syncOf(d.narrow)} onActive={onActive} label="连接数与进程数" />
     </Panel>

@@ -11,9 +11,8 @@ import { SceneStage } from "@/components/SceneStage"
 import { TipLayer } from "@/components/Tip"
 import { Card } from "@/components/ui/card"
 import { Skeleton } from "@/components/ui/skeleton"
-import { openAdmin, preloadAdmin, readMeSnapshot, recordMeSnapshot } from "@/lib/admin"
 import { api, useNodes } from "@/lib/api"
-import { cachedConfig, DEFAULTS, loadConfig, type Config } from "@/lib/config"
+import { cachedConfig, DEFAULTS, settingsFrom, type Config } from "@/lib/config"
 import { isSortKey, narrow, NO_FILTERS, searchNodes, type Filters } from "@/lib/filter"
 import { applyPalette, applyScene, canCrossFade, transitionPalette, transitionScene } from "@/lib/palette"
 import { loadPondEngine, preloadPond, syncPond } from "@/lib/pond"
@@ -31,25 +30,29 @@ const DEFAULT_ICON =
 
 const ICON_LINK = document.querySelector<HTMLLinkElement>('link[rel="icon"]')
 const INITIAL_ICON = ICON_LINK?.getAttribute("href") ?? "/favicon.svg"
-// The hub stamps href="/favicon.svg" with the first 8 hex digits of the served
-// file's SHA-256 (`?v=d777706a` for our public/favicon.svg). Any other digest
-// means the operator uploaded a site icon in the panel, which stays across scenes.
-const HAS_SITE_ICON =
-  INITIAL_ICON !== "/favicon.svg" &&
-  !INITIAL_ICON.startsWith("/favicon.svg?v=d777706a") &&
-  !INITIAL_ICON.startsWith("/favicon.svg?v=8c067ea2")
 
 function syncFavicon(href: string) {
-  if (!HAS_SITE_ICON && ICON_LINK && ICON_LINK.getAttribute("href") !== href) ICON_LINK.href = href
+  if (ICON_LINK && ICON_LINK.getAttribute("href") !== href) ICON_LINK.setAttribute("href", href)
 }
 
 function syncTitle(nodeName: string | undefined, siteName: string | undefined) {
-  document.title = [nodeName, siteName || "Monitor"].filter(Boolean).join(" · ")
+  document.title = [nodeName, siteName || "Komari"].filter(Boolean).join(" · ")
 }
 
-// `history_days` is absent from hubs predating the hourly tier, which kept a
-// week for anonymous callers.
-type Me = { authed: boolean; github: boolean; site_name: string; public_page: boolean; history_days?: number; site?: string }
+/** `/api/me` from Komari: the minimal identity the public page needs. */
+type Me = { logged_in: boolean; username?: string }
+
+/** The public settings Komari publishes at `/api/public`. */
+type Site = {
+  sitename?: string
+  description?: string
+  private_site?: boolean
+  record_preserve_time?: number
+  ping_record_preserve_time?: number
+  theme?: string
+  theme_settings?: unknown
+}
+type PublicAnswer = { status?: string; message?: string; data?: Site }
 
 // Split out because the list page draws no chart: the node page and its charts
 // are fetched immediately after the list paints.
@@ -86,9 +89,9 @@ function store(key: string, value: string) {
   }
 }
 
-// `/node/{id}` is a real page: it survives a reload, can be linked to, and back
-// leaves the detail view rather than the site. The hub serves index.html for any
-// unknown path, so no server-side route is required.
+// `/node/{uuid}` is a real page: it survives a reload, can be linked to, and
+// back leaves the detail view rather than the site. Komari serves index.html
+// for any unknown path, so no server-side route is required.
 type DetailTab = "resources" | "latency"
 
 /**
@@ -130,9 +133,16 @@ function entryKey() {
 }
 
 function useNodeRoute() {
-  const read = (navigated = false): { id: number | null; tab: DetailTab; navigated: boolean } => {
-    const match = location.pathname.match(/^\/node\/(\d+)/)
-    const id = match ? Number(match[1]) : null
+  const read = (navigated = false): { id: string | null; tab: DetailTab; navigated: boolean } => {
+    const match = location.pathname.match(/^\/node\/([^/]+)/)
+    let id: string | null = null
+    if (match) {
+      try {
+        id = decodeURIComponent(match[1])
+      } catch {
+        id = match[1]
+      }
+    }
     const tab: DetailTab = id !== null && new URLSearchParams(location.search).get("tab") === "latency" ? "latency" : "resources"
     return { id, tab, navigated }
   }
@@ -141,7 +151,7 @@ function useNodeRoute() {
   // Where the list was scrolled to when a node was opened, and which node it
   // was, so that coming back returns to the same card, focus and all.
   const listScroll = useRef(0)
-  const opened = useRef<number | null>(null)
+  const opened = useRef<string | null>(null)
   const scrolls = useRef(new Map<string, number>())
   const entry = useRef("")
   const leaveList = (scroll: number) => {
@@ -151,7 +161,7 @@ function useNodeRoute() {
   // Where to scroll and what to focus once the new page is on screen: applied
   // in the commit that shows it, so neither page is ever seen at the other's
   // scroll position.
-  const arrive = useRef<{ top: number; focus: number | null | "title"; charts?: boolean } | null>(null)
+  const arrive = useRef<{ top: number; focus: string | null | "title"; charts?: boolean } | null>(null)
   useEffect(() => {
     // Back and forward land as a click would: on the list where it was left,
     // focus back on the card that was opened; on a node, at the top, focus on
@@ -190,7 +200,7 @@ function useNodeRoute() {
           : next.focus === null
             ? null
             // The card's link, its keyboard way in (NodeLink).
-            : document.querySelector<HTMLElement>(`[data-node="${next.focus}"] a[href]`)
+            : document.querySelector<HTMLElement>(`[data-node="${next.focus.replace(/["\\]/g, "\\$&")}"] a[href]`)
       if (target) {
         // Guard against `content-visibility: auto` intrinsic-height drift when
         // returning to a card far down the list.
@@ -214,7 +224,7 @@ function useNodeRoute() {
     }
   }, [route.id])
   // Stable, so the list and its cards can skip re-rendering.
-  const go = useCallback((next: number | null, tab: DetailTab = "resources") => {
+  const go = useCallback((next: string | null, tab: DetailTab = "resources") => {
     const from = current.current.id
     // Already on that page -- the site name clicked on the list: no page
     // change. A view transition started for it would wait on a route commit
@@ -342,17 +352,17 @@ function swapView(change: () => void) {
 const DARK_MEDIA = matchMedia("(prefers-color-scheme: dark)")
 
 /**
- * The visitor's own choice; failing that the operator's `color_mode`; failing
- * that the system's. Only the toggle writes the choice down: persisting the
- * system's answer on load would pin it. The panel at `/admin/` shares this key
- * on one origin, so it holds to the same rule.
+ * The visitor's own choice (`appearance`, the key Komari's default theme and
+ * documentation share: "light" | "dark" | "system"); failing that the
+ * operator's `color_mode`; failing that the system's. Only the toggle writes
+ * the choice down: persisting the system's answer on load would pin it.
  *
  * `mode` is null until the hub's settings arrive. Until then the mode this
  * browser saw last time stands in for it, which is also what public/boot.js
  * paints the first frame with.
  */
 function useTheme(mode: Config["color_mode"] | null) {
-  const [saved, setSaved] = useState(() => stored("theme"))
+  const [saved, setSaved] = useState(() => stored("appearance"))
   const [remembered] = useState(() => stored("inkpond:mode"))
   const system = useSyncExternalStore(
     (notify) => {
@@ -362,7 +372,8 @@ function useTheme(mode: Config["color_mode"] | null) {
     () => DARK_MEDIA.matches,
   )
   const site = mode ?? remembered
-  const dark = saved ? saved === "dark" : site === "dark" || (site !== "light" && system)
+  const picked = saved === "light" || saved === "dark" ? saved : null
+  const dark = picked ? picked === "dark" : site === "dark" || (site !== "light" && system)
 
   // A change from anywhere but the toggle -- the system's, the operator's --
   // switches at once. The toggle's own change has already been applied, inside
@@ -372,23 +383,14 @@ function useTheme(mode: Config["color_mode"] | null) {
     if (mode) store("inkpond:mode", mode)
   }, [mode])
 
-  // Light, dark, or nothing written down: then the operator's default, and
-  // failing that the system's, which the page follows live.
-  const choice: ThemeChoice = saved === "light" || saved === "dark" ? saved : "auto"
+  const choice: ThemeChoice = picked ?? "auto"
   return [
     dark,
     choice,
     (next: ThemeChoice, at: { x: number; y: number }) => {
-      const value = next === "auto" ? null : next
-      if (value) store("theme", value)
-      else {
-        try {
-          localStorage.removeItem("theme")
-        } catch {
-          // Then the choice lasts until the page is closed.
-        }
-      }
-      const nextDark = value ? value === "dark" : site === "dark" || (site !== "light" && system)
+      const value = next === "auto" ? "system" : next
+      store("appearance", value)
+      const nextDark = next === "auto" ? site === "dark" || (site !== "light" && system) : next === "dark"
       if (nextDark === dark) return setSaved(value)
       transitionPalette(nextDark, at, () => flushSync(() => setSaved(value)))
     },
@@ -405,8 +407,9 @@ function ThemeSwitch({ mode }: { mode: Config["color_mode"] | null }) {
 }
 
 export default function App() {
-  const [me, setMe] = useState<Me | null>(() => readMeSnapshot<Me>())
-  const [meError, setMeError] = useState("")
+  const [me, setMe] = useState<Me | null>(null)
+  const [site, setSite] = useState<Site | null>(null)
+  const [siteError, setSiteError] = useState("")
   const [config, setConfig] = useState<Config | null>(cachedConfig)
   const settings = config ?? DEFAULTS
   // The latency block's settings, for the cards and the node page (CardPing.tsx).
@@ -451,7 +454,7 @@ export default function App() {
   // 2-second live metric pushes never trigger a synchronous layout read.
   const listRef = useRef<HTMLElement>(null)
   const footRef = useRef<HTMLElement>(null)
-  const listTop = useRef<{ scene: SceneChoice; open: number | null; top: number } | null>(null)
+  const listTop = useRef<{ scene: SceneChoice; open: string | null; top: number } | null>(null)
   useLayoutEffect(() => {
     const list = listRef.current
     if (!list) return
@@ -473,16 +476,18 @@ export default function App() {
     applyScene(activeScene === "wraith", sceneSeen.current)
     sceneSeen.current = true
   }, [activeScene])
-  const iconHref = HAS_SITE_ICON
-    ? INITIAL_ICON
-    : activeScene === "wraith"
+  const iconHref =
+    activeScene === "wraith"
       ? WRAITH_ICON
       : activeScene === "off"
         ? DEFAULT_ICON
         : INITIAL_ICON
   useEffect(() => syncFavicon(iconHref), [iconHref])
   const rates = useRates(config ? config.live_rates : null)
-  const { nodes, error, closed } = useNodes()
+  // Private sites close the public RPCs to guests: wait until the site info
+  // says whether this visitor may read them instead of polling into 403s.
+  const liveAllowed = !!me && !!site && !(site.private_site && !me.logged_in)
+  const { nodes, error } = useNodes(liveAllowed)
   // What the list is narrowed to, held here so it survives a visit to a node's
   // page. The order is the visitor's preference and outlives the tab.
   const [filters, setFilters] = useState<Filters>(() => {
@@ -505,27 +510,26 @@ export default function App() {
     swapView(() => setLayout(next))
   }, [layout])
 
-  const loadMe = useCallback(() => {
-    return api<Me>("/me")
-      .then((next) => {
-        recordMeSnapshot(next)
-        setMe(next)
-        setMeError("")
+  const loadSite = useCallback(() => {
+    return Promise.all([api<Me>("/me"), api<PublicAnswer>("/public")])
+      .then(([nextMe, pub]) => {
+        if (!pub || pub.status !== "success" || !pub.data) throw new Error(pub?.message || "读取站点设置失败")
+        setMe(nextMe)
+        setSite(pub.data)
+        setConfig(settingsFrom(pub.data))
+        setSiteError("")
       })
-      .catch((e: Error) => setMeError(e.message))
+      .catch((e: unknown) => setSiteError(e instanceof Error ? e.message : String(e)))
   }, [])
 
   const headRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
-    loadMe()
-    // Requested alongside /me, not after it. It never rejects.
-    void loadConfig().then(setConfig)
-    // Once the page is up: the node page, the panel, and both scene engines,
-    // so neither a click on a card nor a switch of scene waits on the network.
+    void loadSite()
+    // Once the page is up: the node page and both scene engines, so neither a
+    // click on a card nor a switch of scene waits on the network.
     const runIdle = () => {
       void loadDetail()
-      preloadAdmin()
       preloadPond()
       preloadRealm()
     }
@@ -535,21 +539,18 @@ export default function App() {
     }
     const timer = setTimeout(runIdle, 600)
     return () => clearTimeout(timer)
-  }, [loadMe])
+  }, [loadSite])
 
-  // The status page was closed while this tab was open: re-query, and the
-  // effect below sends an anonymous visitor to the panel.
-  useEffect(() => {
-    if (closed) void loadMe()
-  }, [closed, loadMe])
-  useEffect(() => {
-    if (me && !me.public_page && !me.authed) location.href = "/admin/"
-  }, [me])
-
-  const sorted = useMemo(() => [...(nodes ?? [])].sort((a, b) => a.sort - b.sort || a.id - b.id), [nodes])
+  const sorted = useMemo(
+    () => [...(nodes ?? [])].sort((a, b) => a.sort - b.sort || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)),
+    [nodes],
+  )
   const selected = sorted.find((n) => n.id === open)
   const effectiveSort = filters.sort === "ping" && !settings.show_ping ? "default" : filters.sort
-  const pingIds = useMemo(() => sorted.filter((n) => n.cpu_cores > 0 || n.mem_total > 0).map((n) => n.id), [sorted])
+  const pingIds = useMemo(
+    () => sorted.filter((n) => n.metrics !== null || n.cpu_cores > 0 || n.mem_total > 0).map((n) => n.id),
+    [sorted],
+  )
   const pingRanks = usePingRanks(pingIds, effectiveSort === "ping" && open === null, ping)
   // The search box answers each key at once; the list it narrows follows a beat
   // behind when there is a lot to redraw. Nothing below is keyed on the typed
@@ -589,22 +590,34 @@ export default function App() {
     }
   }, [nodes, view.group, view.region, filters])
 
-  useEffect(() => syncTitle(selected?.name, me?.site_name), [selected?.name, me?.site_name])
+  useEffect(() => syncTitle(selected?.name, site?.sitename), [selected?.name, site?.sitename])
 
-  if (!me || !config) return (
+  if (!me || !site || !config) return (
     <div className="relative isolate min-h-svh">
       <div className="relative grid min-h-svh place-items-center p-6 text-sm text-muted-foreground">
-        {meError ? <EmptyState alert title="状态页加载失败" action={{ label: "重试", onClick: loadMe }}>{meError}</EmptyState> : <span data-pond-avoid="" data-sky-avoid="">加载中…</span>}
+        {siteError ? <EmptyState alert title="状态页加载失败" action={{ label: "重试", onClick: () => void loadSite() }}>{siteError}</EmptyState> : <span data-pond-avoid="" data-sky-avoid="">加载中…</span>}
       </div>
     </div>
   )
 
-  // The status page is closed and nobody is signed in: redirect to the panel.
-  if (!me.public_page && !me.authed) return null
+  // Komari's private site: public APIs are closed to anonymous visitors.
+  if (site.private_site && !me.logged_in) return (
+    <div className="relative isolate min-h-svh">
+      <div className="relative grid min-h-svh place-items-center p-6 text-sm text-muted-foreground">
+        <EmptyState icon={DoorIcon} title="这是一个私有站点" action={{ label: "前往登录", onClick: () => { location.href = "/admin" } }}>
+          登录 Komari 后台后即可查看状态页。
+        </EmptyState>
+      </div>
+    </div>
+  )
 
   const primary = settings.primary_currency
   const Detail = detailReady ?? LazyDetail
   const notice = settings.notice.trim()
+  // Komari reports how many hours of metrics it retains; the range tabs never
+  // offer a window longer than that.
+  const historyHours = typeof site.record_preserve_time === "number" ? site.record_preserve_time : 0
+  const historyDays = Math.max(1, Math.min(366, Math.floor(historyHours > 0 ? historyHours / 24 : 7)))
 
   return (
     <PingConfig value={ping}>
@@ -645,18 +658,15 @@ export default function App() {
             onClick={() => go(null)}
           >
             <img src={iconHref} alt="" className="size-5 shrink-0" />
-            <span className="truncate text-[15px]">{me.site_name || "Monitor"}</span>
+            <span className="truncate text-[15px]">{site.sitename || "Komari"}</span>
           </button>
           <div data-pond-avoid="" data-pond-dim="box" data-sky-dim="" className="flex shrink-0 items-center gap-1">
             <a
-              href="/admin/nodes"
-              onClick={openAdmin}
-              onPointerEnter={preloadAdmin}
-              onFocus={preloadAdmin}
+              href="/admin"
               className="inline-flex h-10 items-center gap-1.5 rounded-full px-3 text-sm whitespace-nowrap sm:h-8 text-muted-foreground transition-colors outline-none hover:bg-secondary hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-focus"
             >
               <DoorIcon className="size-4" />
-              {me.authed ? "后台" : "登录"}
+              {me.logged_in ? "后台" : "登录"}
             </a>
             <span className="mx-1 h-4 w-px bg-border" aria-hidden />
             {config?.pond && <SceneMenu choice={shown ? scene : "off"} scene={scene} onPick={pickScene} />}
@@ -699,7 +709,7 @@ export default function App() {
       <main ref={listRef} id="nodes" tabIndex={-1} className="mx-auto w-full max-w-[1320px] flex-1 scroll-mt-4 px-4 pb-10 outline-none sm:px-6">
         {/* The list page's title, for a screen reader's outline; a node page
             has the node's name (NodeHead). */}
-        {open === null && <h1 className="sr-only">{me.site_name || "Monitor"} · 节点列表</h1>}
+        {open === null && <h1 className="sr-only">{site.sitename || "Komari"} · 节点列表</h1>}
         <div key={open === null ? "list" : "detail"} className={cn("space-y-5", navigated && "route-main-enter")}>
         {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
 
@@ -711,7 +721,7 @@ export default function App() {
               <Suspense fallback={<Skeleton className="h-[34rem]" />}>
                 <Detail
                   node={selected}
-                  historyDays={me.history_days ?? 7}
+                  historyDays={historyDays}
                   price={settings.show_price}
                   rates={rates}
                   primary={primary}
@@ -760,7 +770,11 @@ export default function App() {
       <footer ref={footRef} className="mx-auto w-full max-w-[1320px] px-4 pt-4 pb-10 text-center text-xs text-muted-foreground sm:px-6">
         {settings.footer.trim() && <p className="mb-1 break-words">{settings.footer.trim()}</p>}
         <p>
-          <a className="rounded-xs outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-focus" href="https://github.com/monitor-probe/monitor" target="_blank" rel="noreferrer">Monitor</a>
+          Powered by{" "}
+          <a className="rounded-xs outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-focus" href="https://github.com/komari-monitor/komari" target="_blank" rel="noreferrer">Komari Monitor</a>.
+        </p>
+        <p className="mt-1">
+          字景 · Glyphscape
           <span className="mx-1.5 opacity-50">·</span>
           锦鲤来自{" "}
           <a className="rounded-xs outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-focus" href="https://github.com/stqfdyr/ascii-pond" target="_blank" rel="noreferrer">ascii-pond</a>

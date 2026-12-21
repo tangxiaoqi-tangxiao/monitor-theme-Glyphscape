@@ -1,7 +1,13 @@
 import { startTransition, useEffect, useState } from "react"
 
 import { readNodesSnapshot, recordNodesSnapshot } from "./admin.ts"
+import { resolveCountry } from "./countries.ts"
+import { resolveCurrencyISO } from "./cost.ts"
+import { daysUntil, parseTime } from "./format.ts"
 import { whenStill } from "./still.ts"
+
+/** This billing period's traffic as Komari meters it (`traffic_limit_type`). */
+export type TrafficMode = "sum" | "max" | "min" | "up" | "down"
 
 export type Metrics = {
   uptime: number
@@ -17,28 +23,42 @@ export type Metrics = {
   net_tx: number
   total_rx: number
   total_tx: number
-  month_rx: number
-  month_tx: number
   tcp: number
   udp: number
   procs: number
 }
 
+/** The ping statistics Komari attaches to a node's latest status. */
+export type PingStat = { name: string; latest: number; avg: number; tail: number; loss: number; min: number; max: number }
+
 export type Node = {
-  id: number
+  /** Komari client UUID. */
+  id: string
   name: string
+  /** Operator weight; lower comes first. */
   sort: number
-  public: boolean
   online: boolean
-  /** ISO 3166-1 alpha-2, or empty when the hub could not locate the address. */
+  /** ISO 3166-1 alpha-2 resolved from the free-form `region`, or "". */
   country: string
-  /** Set by the operator; empty is ungrouped. Absent from a hub predating groups. */
-  group?: string
-  /** One line the operator wrote for visitors, plain text; empty for none. Absent on older hubs. */
-  public_remark?: string
+  /** The raw `region` field Komari stores. */
+  region: string
+  /** Operator group; empty is ungrouped. */
+  group: string
+  /** Semicolon-separated tags as stored. */
+  tags: string
+  /** One line the operator wrote for visitors, plain text; empty for none. */
+  public_remark: string
+  /** Present only when a signed-in operator reads the node list. */
+  remark?: string
+  /** Partial address Komari sends to guests when that option is enabled. */
+  ip?: string
+  hostname?: string
+  /** Present only when a signed-in operator reads the node list. */
+  agent_version?: string
+  /** Kept for sinceSeen's fallback; Komari reports last_seen_ago below. */
   last_seen: number
-  /** Seconds since `last_seen` on the hub's clock, null for a node never seen. Absent on older hubs. */
-  last_seen_ago?: number | null
+  /** Seconds since the latest report (0 online, null for a node never seen). */
+  last_seen_ago: number | null
   metrics: Metrics | null
   os: string
   kernel: string
@@ -49,38 +69,26 @@ export type Node = {
   mem_total: number
   swap_total: number
   disk_total: number
-  agent_version: string
   price: number
+  /** ISO 4217 code normalised from Komari's free-form currency label. */
   currency: string
-  billing_cycle: string
+  /** Billing cycle in days; -1 is a one-off purchase. */
+  billing_cycle: number
+  /** Local calendar date (YYYY-MM-DD) the node expires, or null. */
   expires_at: string | null
-  /**
-   * Days until `expires_at` on the hub's calendar, negative once past, null
-   * without a date. Absent on older hubs.
-   */
-  expires_in?: number | null
-  /** The provider's traffic unit base. Hubs before 1.6.0 always used 1024. */
-  traffic_base?: 1000 | 1024
+  /** Whole days until `expires_at`, null without a date. */
+  expires_in: number | null
   traffic_limit: number
-  traffic_mode: string
-  traffic_reset_day: number
-  /** Seconds past midnight (0..86399) at which the billing period resets. Panel only; absent on older hubs. */
-  traffic_reset_time?: number
-  /** IANA timezone for billing resets (empty means the hub's zone). Panel only; absent on older hubs. */
-  billing_timezone?: string
+  traffic_mode: TrafficMode
+  /** Bytes are binary units on Komari; kept for the formatters. */
+  traffic_base: 1024
+  /** This billing period's download / upload, as the traffic ledger reports it. */
   total_rx: number
   total_tx: number
-  month_rx: number
-  month_tx: number
-  /** This period's usage as the plan meters it (`traffic_mode`). Absent on older hubs. */
-  month_used?: number
-  month_start: string
-  day_rx: number
-  day_tx: number
-  /** Panel only. */
-  hostname?: string
-  ip?: string
-  remark?: string
+  traffic_cycle_mode?: string
+  traffic_cycle_start?: string | null
+  traffic_cycle_end?: string | null
+  ping?: Record<string, PingStat>
 }
 
 /** Every group in use, in the order of the first node carrying it: the operator's node order decides the tab order. */
@@ -116,16 +124,10 @@ async function failure(res: Response): Promise<ApiError> {
  * which nginx serves unless configured for HTTP/2. Over HTTP/2 Chrome replaces
  * the dead connection after 10 s itself, but only for a request sent once the
  * connection has been idle 10 s; one sent sooner hangs as over HTTP/1.1.
- * Healthy, the slowest request here, a node's history, answers within 3 s on 4G.
  */
 const TIMEOUT = 20_000
 
-/**
- * Further attempts after a timeout. The aborted connection is closed, but the
- * next attempt takes the next idle one, which may be dead as well: Chrome keeps
- * up to six per host, and with four dead the fifth attempt was the first to
- * succeed. Every request here is a GET, so repeating one is safe.
- */
+/** Further attempts after a timeout; every request here is a read, so repeating one is safe. */
 const RETRIES = 6
 
 export async function api<T>(path: string): Promise<T> {
@@ -152,6 +154,51 @@ export async function api<T>(path: string): Promise<T> {
   }
 }
 
+/** A JSON-RPC 2.0 error answered by `/api/rpc2` (Komari's common/public RPC methods). */
+export class RpcError extends Error {
+  code: number
+  constructor(code: number, message: string) {
+    super(message)
+    this.code = code
+  }
+}
+
+type RpcBody<T> = { result?: T; error?: { code?: number; message?: string } }
+
+/**
+ * Calls a Komari JSON-RPC 2.0 method at POST /api/rpc2. Used for the common:*
+ * read-only methods (`getNodes`, `getNodesLatestStatus`, `getRecords`), which
+ * Komari serves to guests and documents alongside its public REST API.
+ */
+export async function rpc<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const res = await fetch("/api/rpc2", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+        signal: AbortSignal.timeout(TIMEOUT),
+      })
+      if (!res.ok) {
+        const info = (await res.json().catch(() => null)) as RpcBody<T> | null
+        const message =
+          info?.error?.message ||
+          (res.status >= 500 ? `服务暂时无法访问（HTTP ${res.status}），稍后再试` : `请求被拦截（HTTP ${res.status}），稍后再试`)
+        throw new RpcError(info?.error?.code ?? res.status, message)
+      }
+      const body = (await res.json().catch((e) => {
+        throw e instanceof SyntaxError ? new RpcError(res.status, "收到的不是状态数据，稍后再试") : e
+      })) as RpcBody<T>
+      if (body.error) throw new RpcError(body.error.code ?? -32603, body.error.message || "请求失败")
+      return body.result as T
+    } catch (e) {
+      if (e instanceof RpcError) throw e
+      const timedOut = e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError")
+      if (!timedOut || attempt >= 2) throw new RpcError(0, "网络连接失败，稍后再试")
+    }
+  }
+}
+
 /**
  * Throughput, one entry per push, of every node that was reporting in it. Kept
  * by node rather than summed: the summary follows whatever the list is narrowed
@@ -161,14 +208,14 @@ export async function api<T>(path: string): Promise<T> {
  * unmounts while a node page is open, so a buffer held there would restart
  * empty on every return.
  *
- * Ten minutes, on a time axis: each entry carries when it was taken. Live pushes
+ * Ten minutes, on a time axis: each entry carries when it was taken. Live polls
  * come every two seconds; what came before the page opened, or while it was
- * hidden, is filled from the hub's history in its minute buckets (`backfill`),
- * so the line is whole from the first paint and after a return, rather than a
- * sliver growing from the right edge.
+ * hidden, is filled from the hub's history (`backfill`), so the line is whole
+ * from the first paint and after a return, rather than a sliver growing from
+ * the right edge.
  */
 export const SPEED_WINDOW = 10 * 60_000
-type Speeds = Map<number, { rx: number; tx: number }>
+type Speeds = Map<string, { rx: number; tx: number }>
 export const speedHistory: { at: number; speeds: Speeds }[] = []
 
 function trimSpeeds(now: number) {
@@ -185,7 +232,7 @@ export function sample(nodes: Node[], at = Date.now()) {
 }
 
 /** The throughput line of the nodes `ids`: their sum in each entry kept, with its time. */
-export function throughput(ids: Iterable<number>): { at: number; rx: number; tx: number }[] {
+export function throughput(ids: Iterable<string>): { at: number; rx: number; tx: number }[] {
   const wanted = [...ids]
   return speedHistory.map(({ at, speeds }) => {
     const total = { at, rx: 0, tx: 0 }
@@ -200,29 +247,16 @@ export function throughput(ids: Iterable<number>): { at: number; rx: number; tx:
   })
 }
 
-/**
- * A history query (`/nodes/{id}/metrics`), queued. The hub answers a fifth
- * concurrent one with 503 rather than queueing it, and this page asks for
- * several at once -- the throughput fill, the cards' latency, a node page --
- * so they wait here instead, two at a time, and a 503 is tried again shortly,
- * three times at most.
- *
- * In three ranks, each first come first served: a node page's charts, which
- * someone is waiting on; then the cards' latency; then the throughput fill,
- * which only completes a line already drawn. The fill sent ahead of the cards
- * held the first latency strip back four seconds on 30 nodes.
- *
- * `wanted` is asked again when a query's turn comes: a card scrolled past
- * before then no longer needs its strip, and its query is dropped with
- * `Unwanted` rather than holding up the cards in view. On a fast scroll to the
- * bottom of 100 nodes, the strips in view waited 19 seconds behind the rest.
- */
-const HISTORY_AT_ONCE = 2
+// ---------------------------------------------------------------------------
+// History queue: foreground (page) queries ahead of background (cards, fill).
+// ---------------------------------------------------------------------------
+
 export type HistoryRank = "high" | "normal" | "low"
 const RANKS: Record<HistoryRank, number> = { high: 2, normal: 1, low: 0 }
 type HistoryJob = { run: () => void; rank: number }
 const historyQueue: HistoryJob[] = []
 let historyRunning = 0
+const HISTORY_AT_ONCE = 2
 function historyPump() {
   while (historyRunning < HISTORY_AT_ONCE && historyQueue.length) {
     historyRunning++
@@ -231,18 +265,29 @@ function historyPump() {
 }
 /** A queued history query given up because its `wanted` said no when its turn came. */
 export class Unwanted extends Error {}
-export function history<T>(path: string, opts: { rank?: HistoryRank; wanted?: () => boolean } = {}, attempt = 0): Promise<T> {
+
+function queueHistory<T>(
+  _key: string,
+  run: () => Promise<T>,
+  opts: { rank?: HistoryRank; wanted?: () => boolean } = {},
+  attempt = 0,
+): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const run = () => {
+    const start = () => {
       if (opts.wanted && !opts.wanted()) {
         historyRunning--
         historyPump()
-        return reject(new Unwanted(path))
+        return reject(new Unwanted(_key))
       }
-      api<T>(path)
+      run()
         .then(resolve, (e: unknown) => {
-          if (e instanceof ApiError && e.status === 503 && attempt < 3) {
-            setTimeout(() => history<T>(path, opts, attempt + 1).then(resolve, reject), 1500 * (attempt + 1))
+          const overloaded =
+            (e instanceof ApiError && e.status === 503) || (e instanceof RpcError && (e.code === 503 || e.code === -32051))
+          if (overloaded && attempt < 3) {
+            setTimeout(
+              () => queueHistory<T>(_key, run, opts, attempt + 1).then(resolve, reject),
+              1500 * (attempt + 1),
+            )
           } else reject(e)
         })
         .finally(() => {
@@ -252,9 +297,197 @@ export function history<T>(path: string, opts: { rank?: HistoryRank; wanted?: ()
     }
     const rank = RANKS[opts.rank ?? "normal"]
     const behind = historyQueue.findIndex((job) => job.rank < rank)
-    if (behind < 0) historyQueue.push({ run, rank })
-    else historyQueue.splice(behind, 0, { run, rank })
+    if (behind < 0) historyQueue.push({ run: start, rank })
+    else historyQueue.splice(behind, 0, { run: start, rank })
     historyPump()
+  })
+}
+
+/** A queued REST history query. */
+export function history<T>(path: string, opts: { rank?: HistoryRank; wanted?: () => boolean } = {}): Promise<T> {
+  return queueHistory(path, () => api<T>(path), opts)
+}
+
+/** A queued JSON-RPC history query (`common:getRecords` for load / ping series). */
+export function rpcHistory<T>(
+  method: string,
+  params: Record<string, unknown>,
+  opts: { rank?: HistoryRank; wanted?: () => boolean } = {},
+): Promise<T> {
+  return queueHistory(`${method} ${JSON.stringify(params)}`, () => rpc<T>(method, params), opts)
+}
+
+// ---------------------------------------------------------------------------
+// Live polling: common:getNodes + common:getNodesLatestStatus.
+// ---------------------------------------------------------------------------
+
+type ClientJson = {
+  uuid?: string
+  name?: string
+  cpu_name?: string
+  virtualization?: string
+  arch?: string
+  cpu_cores?: number
+  cpu_physical_cores?: number
+  os?: string
+  kernel_version?: string
+  gpu_name?: string
+  ipv4?: string
+  ipv6?: string
+  region?: string
+  remark?: string
+  public_remark?: string
+  mem_total?: number
+  swap_total?: number
+  disk_total?: number
+  version?: string
+  weight?: number
+  price?: number
+  billing_cycle?: number
+  auto_renewal?: boolean
+  currency?: string
+  expired_at?: string | null
+  group?: string
+  tags?: string
+  hidden?: boolean
+  traffic_limit?: number
+  traffic_limit_type?: string
+}
+
+type StatusJson = {
+  client?: string
+  time?: string
+  cpu?: number
+  ram?: number
+  ram_total?: number
+  swap?: number
+  swap_total?: number
+  disk?: number
+  disk_total?: number
+  net_in?: number
+  net_out?: number
+  net_total_up?: number
+  net_total_down?: number
+  load?: number
+  load5?: number
+  load15?: number
+  process?: number
+  connections?: number
+  connections_udp?: number
+  online?: boolean
+  uptime?: number
+  message?: string
+  ping?: Record<string, PingStat>
+  traffic_cycle_mode?: string
+  traffic_cycle_start?: string | null
+  traffic_cycle_end?: string | null
+}
+
+type NodesAnswer = Record<string, ClientJson> | ClientJson[]
+type StatusAnswer = Record<string, StatusJson>
+
+export type { ClientJson, StatusJson }
+
+const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0)
+const pad2 = (n: number) => String(n).padStart(2, "0")
+
+/** Local calendar date (YYYY-MM-DD) of an RFC3339 timestamp, or null. */
+function localDate(iso: string | null | undefined): string | null {
+  if (!iso) return null
+  const ms = parseTime(iso)
+  if (!Number.isFinite(ms)) return null
+  const d = new Date(ms)
+  if (d.getFullYear() < 1970) return null
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`
+}
+
+const TRAFFIC_MODES = new Set<TrafficMode>(["sum", "max", "min", "up", "down"])
+function trafficMode(raw: unknown): TrafficMode {
+  return typeof raw === "string" && TRAFFIC_MODES.has(raw as TrafficMode) ? (raw as TrafficMode) : "sum"
+}
+
+function clientList(answer: NodesAnswer | null | undefined): ClientJson[] {
+  if (!answer) return []
+  const list = Array.isArray(answer) ? answer : Object.values(answer)
+  return list.filter((c): c is ClientJson => !!c && typeof c === "object" && typeof c.uuid === "string" && c.uuid !== "")
+}
+
+/**
+ * Merges the node list (`common:getNodes`) with the latest statuses
+ * (`common:getNodesLatestStatus`) into the shape the page draws. A node with
+ * no status has never reported: offline, no metrics, nothing deployed yet.
+ */
+export function buildNodes(clients: ClientJson[], statuses: StatusAnswer, now = Date.now()): Node[] {
+  return clients.map((c) => {
+    const id = c.uuid ?? ""
+    const s = statuses[id]
+    const online = s?.online === true
+    const updated = s?.time ? parseTime(s.time) : NaN
+    const lastSeenAgo = s ? (online ? 0 : Number.isFinite(updated) ? Math.max(0, Math.round((now - updated) / 1000)) : null) : null
+    const metrics: Metrics | null = s
+      ? {
+          uptime: num(s.uptime),
+          cpu: num(s.cpu),
+          load: [num(s.load), num(s.load5), num(s.load15)],
+          mem_total: num(s.ram_total) || num(c.mem_total),
+          mem_used: num(s.ram),
+          swap_total: num(s.swap_total) || num(c.swap_total),
+          swap_used: num(s.swap),
+          disk_total: num(s.disk_total) || num(c.disk_total),
+          disk_used: num(s.disk),
+          net_rx: num(s.net_in),
+          net_tx: num(s.net_out),
+          total_rx: num(s.net_total_down),
+          total_tx: num(s.net_total_up),
+          tcp: Math.max(0, num(s.connections) - num(s.connections_udp)),
+          udp: num(s.connections_udp),
+          procs: num(s.process),
+        }
+      : null
+    const expiresAt = localDate(c.expired_at)
+    const code = resolveCurrencyISO(c.currency) ?? (c.currency ?? "USD")
+    const ping: Record<string, PingStat> | undefined =
+      s?.ping && typeof s.ping === "object" && Object.keys(s.ping).length ? s.ping : undefined
+    return {
+      id,
+      name: c.name || "未命名节点",
+      sort: num(c.weight),
+      online,
+      country: resolveCountry(c.region),
+      region: c.region ?? "",
+      group: c.group ?? "",
+      tags: c.tags ?? "",
+      public_remark: c.public_remark ?? "",
+      ...(c.remark ? { remark: c.remark } : {}),
+      ...(c.ipv4 || c.ipv6 ? { ip: [c.ipv4, c.ipv6].filter(Boolean).join(" · ") } : {}),
+      ...(c.version ? { agent_version: c.version } : {}),
+      last_seen: online || !s ? 0 : Number.isFinite(updated) ? Math.floor(updated / 1000) : 0,
+      last_seen_ago: lastSeenAgo,
+      metrics,
+      os: c.os ?? "",
+      kernel: c.kernel_version ?? "",
+      arch: c.arch ?? "",
+      virt: c.virtualization ?? "",
+      cpu_name: c.cpu_name ?? "",
+      cpu_cores: num(c.cpu_cores),
+      mem_total: num(c.mem_total),
+      swap_total: num(c.swap_total),
+      disk_total: num(c.disk_total),
+      price: num(c.price),
+      currency: code,
+      billing_cycle: num(c.billing_cycle),
+      expires_at: expiresAt,
+      expires_in: expiresAt ? daysUntil(expiresAt, now) : null,
+      traffic_limit: num(c.traffic_limit),
+      traffic_mode: trafficMode(c.traffic_limit_type),
+      traffic_base: 1024,
+      total_rx: num(s?.net_total_down),
+      total_tx: num(s?.net_total_up),
+      ...(s?.traffic_cycle_mode ? { traffic_cycle_mode: s.traffic_cycle_mode } : {}),
+      ...(s?.traffic_cycle_start ? { traffic_cycle_start: s.traffic_cycle_start } : {}),
+      ...(s?.traffic_cycle_end ? { traffic_cycle_end: s.traffic_cycle_end } : {}),
+      ...(ping ? { ping } : {}),
+    }
   })
 }
 
@@ -263,21 +496,14 @@ export function history<T>(path: string, opts: { rank?: HistoryRank; wanted?: ()
 const BACKFILL_MAX = 48
 
 /**
- * Fills the line between `from` and `to` (ms) from the hub's minute buckets of
- * every node in `ids`, each placed at its bucket's middle, wherever no entry
- * already lies within half a minute of it: the start of the window and any
- * gap, whatever else the line holds. All or nothing: if
- * any node's history fails, nothing is added, for the same reason. A hub without
- * the history, or one that keeps it from anonymous visitors, simply adds none.
+ * Fills the line between `from` and `to` (ms) from the hub's network history of
+ * every node in `ids`, wherever no entry already lies within half a minute of
+ * it: the start of the window and any gap, whatever else the line holds. All or
+ * nothing: if any node's history fails, nothing is added, for the same reason.
+ * A hub that keeps no network history simply adds none.
  */
-export async function backfill(ids: number[], from: number, to: number) {
+export async function backfill(ids: string[], from: number, to: number) {
   if (!ids.length || ids.length > BACKFILL_MAX || to - from < 60_000) return
-  // Only where a minute is missing, which a tab hidden for a few seconds
-  // leaves none of: each return to the page asked for every node's history,
-  // to add nothing. And one fill at a time.
-  // A fill asked for while one runs -- the page hidden and shown again
-  // before the first had its answers -- runs after it, or the stretch hidden
-  // the second time stayed a hole in the line.
   if (filling) {
     again = [ids, from, to]
     return
@@ -294,7 +520,7 @@ export async function backfill(ids: number[], from: number, to: number) {
   }
 }
 let filling = false
-let again: [number[], number, number] | null = null
+let again: [string[], number, number] | null = null
 
 /** The longest stretch of the line between `from` and `to` (ms) with no entry on it. */
 export function widestGap(from: number, to: number): number {
@@ -309,31 +535,43 @@ export function widestGap(from: number, to: number): number {
   return Math.max(widest, to - last)
 }
 
-async function fill(ids: number[], from: number, to: number) {
-  type Bucket = { ts: number; net_rx: number; net_tx: number }
+type NetworkRow = { time?: string; net_in?: number; net_out?: number }
+type RecordsAnswer<T> = { records?: Record<string, T[]> | T[] }
+
+function pickRecords<T>(answer: RecordsAnswer<T> | null | undefined, id: string): T[] {
+  const records = answer?.records
+  if (!records) return []
+  if (Array.isArray(records)) return records
+  const list = records[id]
+  return Array.isArray(list) ? list : []
+}
+
+async function fill(ids: string[], from: number, to: number) {
   const hours = Math.min(24, Math.max(1, Math.ceil((Date.now() - from) / 3_600_000)))
-  const minutes = Math.ceil((Date.now() - from) / 60_000) + 2
-  const answers: { id: number; metrics: Bucket[]; step: number }[] = []
+  const answers: { id: string; records: NetworkRow[] }[] = []
   try {
-    // Queued with every other history query (`history`).
-    {
-      const got = await Promise.all(ids.map((id) =>
-        history<{ metrics?: Bucket[]; step?: number }>(`/nodes/${id}/metrics?hours=${hours}&points=${Math.min(1440, hours * 60)}&series=metrics`, { rank: "low" })
-          .then((h) => ({ id, metrics: (h?.metrics ?? []).slice(-minutes), step: h?.step ?? 60 }))))
-      answers.push(...got)
-    }
+    const got = await Promise.all(
+      ids.map((id) =>
+        rpcHistory<RecordsAnswer<NetworkRow>>(
+          "common:getRecords",
+          { type: "load", uuid: id, load_type: "network", hours, maxCount: 180 },
+          { rank: "low" },
+        ).then((answer) => ({ id, records: pickRecords(answer, id) })),
+      ),
+    )
+    answers.push(...got)
   } catch {
     return
   }
   const filled = new Map<number, Speeds>()
-  for (const { id, metrics, step } of answers) {
-    for (const b of metrics) {
-      const at = b.ts * 1000 + (step * 1000) / 2
-      if (at < from || at >= to) continue
+  for (const { id, records } of answers) {
+    for (const r of records) {
+      const at = r.time ? parseTime(r.time) : NaN
+      if (!Number.isFinite(at) || at < from || at >= to) continue
       if (speedHistory.some((e) => Math.abs(e.at - at) < 30_000)) continue
       let speeds = filled.get(at)
       if (!speeds) filled.set(at, (speeds = new Map()))
-      speeds.set(id, { rx: b.net_rx, tx: b.net_tx })
+      speeds.set(id, { rx: num(r.net_in), tx: num(r.net_out) })
     }
   }
   if (!filled.size) return
@@ -346,7 +584,7 @@ async function fill(ids: number[], from: number, to: number) {
 export function safeNodes(nodes: Node[]): Node[] {
   const number = (v: unknown) => typeof v === "number" && Number.isFinite(v) && v >= 0
   const fields = ["uptime", "cpu", "mem_total", "mem_used", "swap_total", "swap_used", "disk_total", "disk_used",
-    "net_rx", "net_tx", "total_rx", "total_tx", "month_rx", "month_tx", "tcp", "udp", "procs"] as const
+    "net_rx", "net_tx", "total_rx", "total_tx", "tcp", "udp", "procs"] as const
   return nodes.map((node) => {
     const m = node.metrics
     return !m || (fields.every((key) => number(m[key])) && Array.isArray(m.load) && m.load.length === 3 && m.load.every(number))
@@ -360,7 +598,7 @@ export function safeNodes(nodes: Node[]): Node[] {
  * is all a node has: the node, its metrics, their load averages.
  *
  * `last_seen_ago` alone is compared by the minute: the hub counts it up on
- * every push for a node that has gone quiet, and the page shows it in minutes
+ * every poll for a node that has gone quiet, and the page shows it in minutes
  * at its finest (`uptime`), so a count that has not crossed a minute changes
  * nothing on screen and the offline card is left as drawn.
  */
@@ -379,34 +617,33 @@ function same(a: unknown, b: unknown, depth = 3): boolean {
 
 /**
  * The nodes of `next`, each replaced by its object in `previous` when nothing
- * in it changed. Every push parses into all-new objects, so without this no
+ * in it changed. Every poll parses into all-new objects, so without this no
  * card could tell by identity that its node is as it was, and every card on
  * the page would draw again every two seconds -- an offline one included.
  */
-export function reuseNodes(previous: Map<number, Node>, next: Node[]): Node[] {
+export function reuseNodes(previous: Map<string, Node>, next: Node[]): Node[] {
   return next.map((node) => {
     const old = previous.get(node.id)
     return old && same(old, node) ? old : node
   })
 }
 
-/**
- * Asks the hub to gzip each pushed frame, sent then as a binary message: a
- * hundred reporting nodes are about 110 KB of JSON every two seconds, 15 KB
- * compressed. Only where the browser can decompress it; a hub that predates the
- * parameter ignores it and sends text, which [frameText] passes through.
- */
-const GZIP = typeof DecompressionStream === "function" ? "?gzip" : ""
+const POLL_MS = 2000
+const FULL_EVERY = 15 // re-read basic info every 30 s; live status every 2 s
+const FAIL_MS = 5000
 
-/** A pushed frame as text: a gzipped one arrives as binary. */
-const frameText = (data: string | Blob) =>
-  typeof data === "string" ? data : new Response(data.stream().pipeThrough(new DecompressionStream("gzip"))).text()
+function errorMessage(e: unknown): string {
+  if (e instanceof RpcError && e.code === -32601) return "当前 Komari 版本不支持主题所需的公共 RPC，请升级 Komari 后再试"
+  return e instanceof Error ? e.message : String(e)
+}
 
 /**
- * Live node list. Uses the WebSocket the hub pushes every two seconds, falling
- * back to polling if it cannot be established.
+ * Live node list. Polls Komari's documented common RPC methods every two
+ * seconds (`getNodesLatestStatus`), re-reading the basic node list once on load
+ * and every 30 s (`getNodes`). Pauses while the tab is hidden and catches up
+ * immediately on return.
  */
-export function useNodes() {
+export function useNodes(active = true) {
   const [nodes, setNodes] = useState<Node[] | null>(() => {
     const cached = readNodesSnapshot<Node>()
     if (!cached) return null
@@ -415,214 +652,108 @@ export function useNodes() {
     return safe
   })
   const [error, setError] = useState<string | null>(null)
-  // Set when the hub answers 401: the status page has been closed to anonymous
-  // callers since this tab loaded. The hub also ends the stream, so this surfaces
-  // on the fallback fetch the reconnect starts; a close allows a client to
-  // re-query its state but cannot compel it.
-  const [closed, setClosed] = useState(false)
 
   useEffect(() => {
-    let socket: WebSocket | null = null
-    let poll: ReturnType<typeof setInterval> | null = null
-    let retry: ReturnType<typeof setTimeout> | null = null
-    let silent: ReturnType<typeof setTimeout> | null = null
-
-    // The throughput line is on a time axis, so a gap -- the page hidden, the
-    // stream silent -- is time with no pushes. The first arrival on load, and
-    // the first after a return, fill it from the hub's minute history.
+    if (!active) return
+    let disposed = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let running = false
+    let clients: ClientJson[] | null = null
+    let polls = 0
     let gap = true
-    // When the last list arrived, by either path.
-    let lastReceived = 0
-    let previous = new Map<number, Node>()
+    let previous = new Map<string, Node>()
+    let saved = false
+    let unsaved: Node[] | null = null
+
+    const record = (list: Node[]) => {
+      if (saved) {
+        unsaved = list
+        return
+      }
+      saved = true
+      recordNodesSnapshot(list)
+    }
+    const save = () => {
+      if (unsaved) recordNodesSnapshot(unsaved)
+      unsaved = null
+    }
+
     const receive = (list: Node[]) => {
       const safe = reuseNodes(previous, safeNodes(list))
       previous = new Map(safe.map((n) => [n.id, n]))
       const now = Date.now()
-      lastReceived = now
-      if (gap) void backfill(safe.filter((n) => n.online && n.metrics).map((n) => n.id), now - SPEED_WINDOW, now)
-      gap = false
-      sample(safe, now)
+      if (gap) {
+        gap = false
+        void backfill(safe.filter((n) => n.online && n.metrics).map((n) => n.id), now - SPEED_WINDOW, now)
+      }
+      const accepted = safe
       // Not mid-way through a palette change, where a full re-render would stall it.
       whenStill("nodes", () => {
-        // In a transition, so the list is rendered in slices between the
-        // scenes' frames rather than as one long task: the first, at 1 ms a card
-        // on a desktop and several times that on a phone, took 77 ms for 30
-        // nodes and 147 ms for 100; then each push.
-        startTransition(() => setNodes(safe))
+        if (disposed) return
+        startTransition(() => setNodes(accepted))
         setError(null)
-        setClosed(false)
       })
+      record(accepted)
     }
 
-    // The snapshot a reload or the panel mounts from. Serialising it is some
-    // 30 KB of JSON into sessionStorage, which on every push cost more than the
-    // push itself; only the last one before the page goes is ever read. So the
-    // first is kept at once, for a handoff to the panel straight after load, and
-    // the rest wait for the page to be hidden, left or unmounted -- the panel's
-    // handoff unmounts this page before it asks for the list.
-    let saved = false
-    let unsaved: { nodes: Node[]; admin?: boolean } | null = null
-    const record = (nodes: Node[], admin?: boolean) => {
-      if (saved) {
-        unsaved = { nodes, admin }
-        return
-      }
-      saved = true
-      recordNodesSnapshot(nodes, admin)
-    }
-    const save = () => {
-      if (unsaved) recordNodesSnapshot(unsaved.nodes, unsaved.admin)
-      unsaved = null
+    const schedule = (delay: number) => {
+      clearTimeout(timer)
+      if (!disposed && !document.hidden) timer = setTimeout(poll, delay)
     }
 
-    // Bumped by `pause`: a request started before the page was hidden may fail
-    // or land after a fresh one, and neither result describes the page now.
-    let epoch = 0
-    // One request at a time: against a hub that has stopped answering, one
-    // every five seconds, each waiting out its retries, piled up past the
-    // browser's six connections to the host. Per epoch, so one left hanging
-    // from before the page was hidden does not hold back the fetch on return.
-    let fetching = -1
-    const fetchOnce = () => {
-      if (fetching === epoch) return
-      const started = (fetching = epoch)
-      const asked = Date.now()
-      return api<{ nodes: Node[]; admin?: boolean }>("/nodes")
-        .then((d) => {
-          // Nor does a late answer replace a list that arrived after it was asked for.
-          if (started !== epoch || lastReceived > asked) return
-          record(d.nodes, d.admin)
-          receive(d.nodes)
-        })
-        .catch((e: Error) => {
-          if (started !== epoch) return
-          // A request lost on a dead pooled connection says nothing of an open
-          // stream, whose own watchdog reports it going quiet.
-          if (e instanceof ApiError && e.status === 0 && socket?.readyState === WebSocket.OPEN) return
-          setError(e.message)
-          if (e instanceof ApiError && e.status === 401) setClosed(true)
-        })
-        .finally(() => {
-          if (fetching === started) fetching = -1
-        })
-    }
-
-    const url = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/ws${GZIP}`
-    // A hub restart closes every stream. Without reconnecting, a page that
-    // outlives a deploy would remain on the fallback poll for the rest of its
-    // life, refreshing every 5 seconds rather than 2 with no indication.
-    const connect = () => {
-      let opened: WebSocket
+    const poll = async () => {
+      if (running || disposed || document.hidden) return
+      running = true
+      let failed = false
       try {
-        opened = new WebSocket(url)
-      } catch {
-        poll ??= setInterval(fetchOnce, 5000)
-        return
-      }
-      socket = opened
-      // Re-armed by every frame read. Five of the hub's two-second pushes without one
-      // mean the connection died without closing, as when a NAT on the path
-      // forgets it or the hub's machine drops off the network; the browser sends
-      // nothing on it and would notice only when TCP keepalive gives up, 450 s
-      // later in Chrome. The stream is replaced rather
-      // than closed and awaited: on a dead connection the close event arrives
-      // only after the 60 s closing handshake times out. The notice stays until
-      // data arrives, since with no network the fetch started alongside may hang
-      // rather than fail.
-      const watch = () => {
-        if (silent) clearTimeout(silent)
-        silent = setTimeout(() => {
-          // The notice only if nothing has come by the poll either: a stream
-          // that never sends, behind a proxy that accepts it, is replaced every
-          // ten seconds while the poll keeps the figures current.
-          if (Date.now() - lastReceived >= 10_000) setError("实时数据中断，正在重新连接")
-          replace()
-        }, 10_000)
-      }
-      watch()
-      // In arrival order: a gzipped frame decodes asynchronously, and one that
-      // finishes after this stream closed or was replaced describes nothing
-      // current. Only a frame that reads re-arms the watchdog, so a stream whose
-      // frames cannot be read counts as silent and is replaced.
-      let decoded = Promise.resolve()
-      opened.onmessage = (event) => {
-        decoded = decoded
-          .then(async () => {
-            const frame = JSON.parse(await frameText(event.data)) as { nodes: Node[]; admin?: boolean }
-            if (opened.readyState !== WebSocket.OPEN) return
-            watch()
-            record(frame.nodes, frame.admin)
-            receive(frame.nodes)
-            // The stream has returned; the poll was only covering for it.
-            if (poll) {
-              clearInterval(poll)
-              poll = null
-            }
-          })
-          .catch((e) => console.warn("live frame dropped:", e))
-      }
-      opened.onerror = () => opened.close()
-      opened.onclose = () => {
-        if (silent) clearTimeout(silent)
-        poll ??= setInterval(fetchOnce, 5000)
-        retry = setTimeout(connect, 5000)
+        const full = clients === null || polls % FULL_EVERY === 0
+        if (full) {
+          const [nodeAnswer, statuses] = await Promise.all([
+            rpc<NodesAnswer>("common:getNodes"),
+            rpc<StatusAnswer>("common:getNodesLatestStatus"),
+          ])
+          if (disposed) return
+          clients = clientList(nodeAnswer)
+          receive(buildNodes(clients, statuses))
+        } else {
+          const statuses = await rpc<StatusAnswer>("common:getNodesLatestStatus")
+          if (disposed) return
+          receive(buildNodes(clients!, statuses))
+        }
+        polls++
+      } catch (e) {
+        failed = true
+        if (!disposed) setError(errorMessage(e))
+      } finally {
+        running = false
+        schedule(failed ? FAIL_MS : POLL_MS)
       }
     }
 
-    // A silent stream swapped for a new one, the poll covering meanwhile. Not
-    // `resume`, whose `pause` stopped the poll each time, so that data came
-    // only once per replacement.
-    const replace = () => {
-      if (socket) {
-        socket.onclose = null
-        socket.close()
-        socket = null
+    const onVisibility = () => {
+      if (document.hidden) {
+        clearTimeout(timer)
+        save()
+        gap = true
+      } else {
+        clearTimeout(timer)
+        gap = true
+        polls = 0
+        void poll()
       }
-      if (retry) clearTimeout(retry)
-      retry = null
-      gap = true
-      poll ??= setInterval(fetchOnce, 5000)
-      fetchOnce()
-      connect()
     }
-
-    // A phone suspends a page it sends to the background and drops its
-    // connections without telling it. Back in front, the socket may still read
-    // as open while nothing arrives, or close and wait out the retry, either
-    // way leaving the figures from before; a request caught in flight fails.
-    // So a hidden page lets go of the stream and starts nothing, and a visible
-    // one fetches at once and opens a fresh stream.
-    const pause = () => {
-      save()
-      epoch++
-      if (socket) {
-        socket.onclose = null
-        socket.close()
-        socket = null
-      }
-      if (poll) clearInterval(poll)
-      if (retry) clearTimeout(retry)
-      if (silent) clearTimeout(silent)
-      poll = retry = silent = null
-    }
-    const resume = () => {
-      pause()
-      gap = true
-      fetchOnce()
-      connect()
-    }
-    const visibility = () => (document.hidden ? pause() : resume())
-    document.addEventListener("visibilitychange", visibility)
-    // A reload or a link away does not always hide the page first.
+    document.addEventListener("visibilitychange", onVisibility)
     addEventListener("pagehide", save)
-    resume()
+    void poll()
 
     return () => {
-      document.removeEventListener("visibilitychange", visibility)
+      disposed = true
+      clearTimeout(timer)
+      document.removeEventListener("visibilitychange", onVisibility)
       removeEventListener("pagehide", save)
-      pause()
+      save()
     }
-  }, [])
+  }, [active])
 
-  return { nodes, error, closed }
+  return { nodes, error }
 }

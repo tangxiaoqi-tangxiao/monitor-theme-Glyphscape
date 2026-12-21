@@ -1,7 +1,6 @@
-import manifest from "../../theme.json"
-import { api } from "@/lib/api"
+import manifest from "../../komari-theme.json"
 
-/** The settings declared in theme.json, as this theme reads them. */
+/** The settings declared in komari-theme.json, as this theme reads them. */
 export type Config = {
   notice: string
   show_summary: boolean
@@ -23,16 +22,20 @@ export type Config = {
 }
 
 type Field = {
-  key: string
+  key?: string
   type: string
-  default: unknown
-  options?: { value: string }[]
-  min?: number
-  max?: number
+  default?: unknown
+  options?: string
+}
+
+type Configuration = {
+  type?: string
+  data?: Field[]
 }
 
 // Group headings (`type: "title"`) hold no value.
-const fields = (manifest.config as unknown as Field[]).filter((f) => f.type !== "title")
+const fields = (((manifest as { configuration?: Configuration }).configuration?.data ?? []) as Field[])
+  .filter((f) => typeof f.key === "string" && f.key !== "" && f.type !== "title")
 
 /**
  * The panel's own check of a value against its declaration. A saved value may
@@ -42,27 +45,28 @@ const fields = (manifest.config as unknown as Field[]).filter((f) => f.type !== 
  */
 function fits(field: Field, value: unknown): boolean {
   switch (field.type) {
-    case "boolean":
+    case "switch":
       return typeof value === "boolean"
     case "number":
       return typeof value === "number" && Number.isFinite(value)
-        && value >= (field.min ?? -Infinity) && value <= (field.max ?? Infinity)
-    case "select":
-      return !!field.options?.some((option) => option.value === value)
+    case "select": {
+      const options = (field.options ?? "").split(",").map((s) => s.trim()).filter(Boolean)
+      return typeof value === "string" && options.includes(value)
+    }
     default:
       return typeof value === "string"
   }
 }
 
 const pick = (saved: Record<string, unknown>) =>
-  Object.fromEntries(fields.map((f) => [f.key, fits(f, saved[f.key]) ? saved[f.key] : f.default])) as Config
+  Object.fromEntries(fields.map((f) => [f.key!, fits(f, saved[f.key!]) ? saved[f.key!] : f.default])) as Config
 
-/** What the page shows until the hub's answer arrives, and whenever it does not. */
+/** What the page shows until the hub's public settings arrive, and whenever they are missing. */
 export const DEFAULTS = pick({})
 
 const CACHE_KEY = "inkpond:config"
 
-/** Last validated settings saved in this browser, for immediate mount across navigations. */
+/** Last validated settings saved in this browser, for immediate mount across reloads. */
 export function cachedConfig(): Config | null {
   try {
     const raw = typeof localStorage !== "undefined" ? localStorage.getItem(CACHE_KEY) : null
@@ -75,20 +79,18 @@ export function cachedConfig(): Config | null {
 }
 
 /**
- * The operator's settings over the defaults declared in theme.json, which the
- * hub does not store. Any failure, a hub predating settings (404) included,
- * renders the defaults rather than an error.
+ * Reads the operator's settings out of the `theme_settings` Komari publishes
+ * through `/api/public` (`data.theme_settings`). Missing or malformed fields
+ * fall back to the defaults declared in komari-theme.json.
  */
-export function loadConfig(): Promise<Config> {
-  return api<Record<string, unknown>>(`/themes/${manifest.short}/config`)
-    .then((saved) => {
-      const cfg = pick(saved && typeof saved === "object" ? saved : {})
-      try {
-        if (typeof localStorage !== "undefined") localStorage.setItem(CACHE_KEY, JSON.stringify(cfg))
-      } catch {
-        // Storage may be disabled for the site.
-      }
-      return cfg
-    })
-    .catch(() => cachedConfig() ?? DEFAULTS)
+export function settingsFrom(publicInfo: unknown): Config {
+  const info = publicInfo && typeof publicInfo === "object" ? (publicInfo as { theme_settings?: unknown }) : null
+  const saved = info?.theme_settings
+  const cfg = pick(saved && typeof saved === "object" && !Array.isArray(saved) ? (saved as Record<string, unknown>) : {})
+  try {
+    if (typeof localStorage !== "undefined") localStorage.setItem(CACHE_KEY, JSON.stringify(cfg))
+  } catch {
+    // Storage may be disabled for the site.
+  }
+  return cfg
 }

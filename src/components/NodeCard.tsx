@@ -34,7 +34,7 @@ const DISTROS: [string, SimpleIcon][] = [
  * opens in a new tab. A plain click goes on to the card or row around it,
  * which opens the page in place with its transition.
  */
-export function NodeLink({ id, children }: { id: number; children: ReactNode }) {
+export function NodeLink({ id, children }: { id: string; children: ReactNode }) {
   return (
     <a
       href={`/node/${id}`}
@@ -53,7 +53,7 @@ export function NodeLink({ id, children }: { id: number; children: ReactNode }) 
 // disk -- and the hub retains its traffic totals whether connected or not. A node
 // that never connected is the only case with nothing to show.
 export function deployed(node: Node) {
-  return node.cpu_cores > 0 || node.mem_total > 0
+  return node.metrics !== null || node.cpu_cores > 0 || node.mem_total > 0
 }
 
 /**
@@ -183,7 +183,7 @@ function Expiry({ days }: { days: number | null }) {
 const Price = memo(function Price({ price, currency, billing_cycle, days, rates, primary }: {
   price: number
   currency: string
-  billing_cycle: string
+  billing_cycle: number
   days: number | null
   rates: Rates
   primary: "CNY" | "USD"
@@ -406,11 +406,11 @@ export const NodeCard = memo(function NodeCard({ node, price, remarks, rates, pr
             </span>
             <span className="tnum inline-flex items-center gap-1.5 text-muted-foreground">
               <InIcon className="size-3" />
-              累计 {trafficBytes(node.total_rx, node.traffic_base)}
+              本期 {trafficBytes(node.total_rx, node.traffic_base)}
             </span>
             <span className="tnum inline-flex items-center gap-1.5 text-muted-foreground">
               <OutIcon className="size-3" />
-              累计 {trafficBytes(node.total_tx, node.traffic_base)}
+              本期 {trafficBytes(node.total_tx, node.traffic_base)}
             </span>
           </div>
           <CardPing id={node.id} onOpen={onOpen} />

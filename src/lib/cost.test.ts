@@ -1,5 +1,5 @@
 // The price figures: run with `npm test`, as format.test.ts is.
-import { convert, cycleMonths, monthly, remaining, sum, type Rates } from "./cost.ts"
+import { convert, cycleMonths, monthly, remaining, resolveCurrencyISO, sum, type Rates } from "./cost.ts"
 import { keepRates, mergeRates, sameRates, withBuiltIn } from "./rates.ts"
 
 let failed = 0
@@ -13,29 +13,40 @@ function eq(got: unknown, want: unknown, what: string) {
 const near = (got: number | null, want: number, what: string) =>
   eq(got === null ? null : Math.round(got * 100) / 100, want, what)
 
-const plan = (price: number, billing_cycle: string, currency = "USD") => ({ price, billing_cycle, currency })
+const plan = (price: number, billing_cycle: number, currency = "USD") => ({ price, billing_cycle, currency })
 
-eq(cycleMonths("yearly"), 12, "带名字的周期")
-eq(cycleMonths("60m"), 60, "<n>m 是月数")
-eq(cycleMonths("once"), 0, "一次性没有周期")
-eq(Number.isNaN(cycleMonths("weekly")), true, "不认识的周期是 NaN")
+eq(cycleMonths(365), 12, "年付周期")
+eq(cycleMonths(90), 3, "季付周期")
+eq(cycleMonths(30), 1, "月付周期")
+eq(cycleMonths(60), 2, "其余天数按月折算")
+eq(cycleMonths(-1), 0, "一次性没有周期")
+eq(Number.isNaN(cycleMonths(0)), true, "零天是不认识的周期")
 
-near(monthly(plan(120, "yearly")), 10, "年付摊到每月")
-near(monthly(plan(30, "quarterly")), 10, "季付摊到每月")
-eq(monthly(plan(0, "monthly")), null, "免费的节点不计入")
-eq(monthly(plan(120, "once")), null, "一次性不是每月的支出")
-eq(monthly(plan(120, "weekly")), null, "不认识的周期不计入")
+near(monthly(plan(120, 365)), 10, "年付摊到每月")
+near(monthly(plan(30, 90)), 10, "季付摊到每月")
+eq(monthly(plan(0, 30)), null, "免费的节点不计入")
+eq(monthly(plan(120, -1)), null, "一次性不是每月的支出")
+eq(monthly(plan(120, 0)), null, "不认识的周期不计入")
 
 // A year is 365.25 days here, so a full yearly term is worth its price.
-near(remaining(plan(120, "yearly"), 365.25), 120, "整期剩余等于价格")
-near(remaining(plan(120, "yearly"), 36.525), 12, "剩十分之一就值十分之一")
-near(remaining(plan(10, "monthly"), 365.25), 120, "预付一年的月付值十二个月")
-eq(remaining(plan(120, "yearly"), 0), null, "今天到期，没有剩余")
-eq(remaining(plan(120, "yearly"), -3), null, "已过期，没有剩余")
-eq(remaining(plan(120, "yearly"), null), null, "没有到期日，无从折算")
-eq(remaining(plan(120, "yearly"), undefined), null, "旧 hub 没给天数")
-eq(remaining(plan(120, "once"), 100), null, "一次性不折算")
-eq(remaining(plan(0, "yearly"), 100), null, "免费的不折算")
+near(remaining(plan(120, 365), 365.25), 120, "整期剩余等于价格")
+near(remaining(plan(120, 365), 36.525), 12, "剩十分之一就值十分之一")
+near(remaining(plan(10, 30), 365.25), 120, "预付一年的月付值十二个月")
+eq(remaining(plan(120, 365), 0), null, "今天到期，没有剩余")
+eq(remaining(plan(120, 365), -3), null, "已过期，没有剩余")
+eq(remaining(plan(120, 365), null), null, "没有到期日，无从折算")
+eq(remaining(plan(120, 365), undefined), null, "旧 hub 没给天数")
+eq(remaining(plan(120, -1), 100), null, "一次性不折算")
+eq(remaining(plan(0, 365), 100), null, "免费的不折算")
+
+// Komari's free-form currency label normalises to ISO 4217 where possible.
+eq(resolveCurrencyISO("￥"), "CNY", "全角人民币符号")
+eq(resolveCurrencyISO("¥"), "CNY", "人民币符号")
+eq(resolveCurrencyISO("$"), "USD", "美元符号")
+eq(resolveCurrencyISO("HK$"), "HKD", "港币符号")
+eq(resolveCurrencyISO("eur"), "EUR", "三字母代码不分大小写")
+eq(resolveCurrencyISO("港币"), null, "不认识的货币不猜")
+eq(resolveCurrencyISO(""), "USD", "留空按 Komari 默认美元")
 
 const rates = { date: "2026-11-11", live: true, cny: { USD: 7, EUR: 8 } }
 eq(convert(10, "USD", rates), { cny: 70, usd: 10 }, "美元原样保留，人民币按汇率")

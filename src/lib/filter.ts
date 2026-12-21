@@ -56,10 +56,10 @@ function priceRank(n: Node, rates?: Rates): number | null {
 
 const collator = new Intl.Collator("zh-CN", { numeric: true, sensitivity: "base" })
 
-/** The operator's order: `sort`, then the order the nodes were added in. */
-const byDefault = (a: Node, b: Node) => a.sort - b.sort || a.id - b.id
+/** The operator's order: `weight`, then the order the nodes were added in (UUID). */
+const byDefault = (a: Node, b: Node) => a.sort - b.sort || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
 
-export function sortNodes(nodes: Node[], key: SortKey, ping?: ReadonlyMap<number, number | null>, rates?: Rates): Node[] {
+export function sortNodes(nodes: Node[], key: SortKey, ping?: ReadonlyMap<string, number | null>, rates?: Rates): Node[] {
   if (key === "default") return [...nodes].sort(byDefault)
   if (key === "name") return [...nodes].sort((a, b) => collator.compare(a.name, b.name) || byDefault(a, b))
   const rank =
@@ -85,16 +85,16 @@ export function sortNodes(nodes: Node[], key: SortKey, ping?: ReadonlyMap<number
 
 /**
  * The nodes matching what was typed: every word of it found somewhere in the
- * node's name, group, country, system or public remark -- and in its private
- * remark, hostname and address, which only a signed-in operator is sent.
+ * node's name, group, region, tags, system or public remark -- and in its
+ * private remark and address, which only a signed-in operator is sent.
  */
 export function searchNodes(nodes: Node[], query: string): Node[] {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean)
   if (!words.length) return nodes
   return nodes.filter((n) => {
     const text = [
-      n.name, n.group, n.country, n.country && countryName(n.country), n.os, n.arch, n.virt, n.public_remark,
-      n.remark, n.hostname, n.ip,
+      n.name, n.group, n.region, n.country, n.country && countryName(n.country), n.tags, n.os, n.arch, n.virt,
+      n.public_remark, n.remark, n.hostname, n.ip,
     ].filter(Boolean).join("\n").toLowerCase()
     return words.every((word) => text.includes(word))
   })
@@ -110,15 +110,13 @@ export type Filters = { group: string | null; region: string | null; query: stri
 export const NO_FILTERS: Filters = { group: null, region: null, query: "", sort: "default", status: null }
 
 /**
- * The states a node can be picked out by, as in the hub's own node list:
- * gone quiet, near its traffic quota, near or past its expiry, and -- seen only
- * by a signed-in operator -- not public.
+ * The states a node can be picked out by, as in Komari's own node list: gone
+ * quiet, near its traffic quota, and near or past its expiry.
  */
 export const STATUSES = [
   ["offline", "离线"],
   ["traffic", "流量预警"],
   ["expiring", "即将到期"],
-  ["private", "不公开"],
 ] as const
 export type Status = (typeof STATUSES)[number][0]
 
@@ -130,7 +128,7 @@ const EXPIRY_WARN = 7
 export function hasStatus(n: Node, status: Status): boolean {
   switch (status) {
     case "offline":
-      return !n.online && (n.cpu_cores > 0 || n.mem_total > 0)
+      return !n.online && (n.metrics !== null || n.cpu_cores > 0 || n.mem_total > 0)
     case "traffic": {
       if (!(n.traffic_limit > 0)) return false
       return percent(monthUsage(n), n.traffic_limit) >= TRAFFIC_WARN
@@ -139,8 +137,6 @@ export function hasStatus(n: Node, status: Status): boolean {
       const days = n.expires_in !== undefined ? n.expires_in : daysUntil(n.expires_at)
       return days !== null && days <= EXPIRY_WARN
     }
-    case "private":
-      return n.public === false
   }
 }
 
@@ -149,7 +145,7 @@ export function hasStatus(n: Node, status: Status): boolean {
  * has since emptied -- renamed, the node moved -- falls back to all of them
  * rather than to an empty page; the caller writes the corrected filters back.
  */
-export function narrow(nodes: Node[], filters: Filters, ping?: ReadonlyMap<number, number | null>, rates?: Rates) {
+export function narrow(nodes: Node[], filters: Filters, ping?: ReadonlyMap<string, number | null>, rates?: Rates) {
   const groups = [...new Set(nodes.map((n) => n.group ?? "").filter(Boolean))]
   const ungrouped = nodes.filter((n) => !n.group).length
   const group =

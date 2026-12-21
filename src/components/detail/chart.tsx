@@ -221,17 +221,18 @@ export function Swatch({ color, dash }: { color: string; dash?: string }) {
  * keyboard focus: the panels beside it share the cursor, and a mouse over any
  * of them would otherwise have it talking.
  */
-export function Panel({ title, keys, readout, announce = false, said, children }: {
+export function Panel({ title, keys, readout, announce = false, said, className, children }: {
   title: string
   keys?: Key[]
   readout?: ReactNode
   announce?: boolean
   said?: string | null
+  className?: string
   children: ReactNode
 }) {
   const [keyed, setKeyed] = useState(false)
   return (
-    <div className="min-w-0">
+    <div className={className ? `min-w-0 ${className}` : "min-w-0"}>
       <div className="relative mb-2 flex h-5 items-center justify-between gap-3">
         <h3 className="truncate text-xs leading-4 font-medium text-muted-foreground">{title}</h3>
         {keys && (

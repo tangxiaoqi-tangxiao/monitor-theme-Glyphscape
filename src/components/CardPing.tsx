@@ -1,19 +1,21 @@
 import { createContext, memo, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 
-import { history, Unwanted } from "@/lib/api"
+import { rpcHistory, Unwanted } from "@/lib/api"
+import { parseTime } from "@/lib/format"
 import { cancelIntentPrefetch, onIntentDown, onIntentEnter } from "@/lib/detail-cache"
 import { blockTier, MID_MS, pickProbes, recent, SLOW_MS } from "@/lib/latency"
 import { cn } from "@/lib/utils"
 
 /**
- * Each node's latency to a few probes -- 电信, 联通, 移动 by default -- on its
- * card and on its page: the latest round trip, a strip of the last hour (or
- * whatever the operator picked) in which a darker block is a slower stretch,
- * and the window's loss. Asked for in issue #2: "which hours were slowest".
+ * Each node's latency to a few Ping tasks -- 电信, 联通, 移动 by default -- on
+ * its card and on its page: the latest round trip, a strip of the last hour
+ * (or whatever the operator picked) in which a darker block is a slower
+ * stretch, and the window's loss. Asked for in issue #2: "which hours were
+ * slowest".
  *
- * One history query per node and window, `series=ping`, queued with every
- * other (`history` in api.ts), asked only once the card is on screen, kept a
- * minute, and shared by the card and the page.
+ * One `common:getRecords` query per node and window, queued with every other
+ * history query (`rpcHistory` in api.ts), asked only once the card is on screen,
+ * kept a minute, and shared by the card and the page.
  */
 
 type PingPoint = { task_id: number; ts: number; latency: number | null; loss?: number }
@@ -33,10 +35,10 @@ const listeners = new Map<string, Set<() => void>>()
 const anyListeners = new Set<() => void>()
 const inflight = new Set<string>()
 let cacheVersion = 0
-const EMPTY_RANKS: ReadonlyMap<number, number | null> = new Map()
+const EMPTY_RANKS: ReadonlyMap<string, number | null> = new Map()
 
 // How many cards near the screen, and sorts by latency, want each key now. A
-// query queued for a key no one wants by its turn is dropped (`history`), and
+// query queued for a key no one wants by its turn is dropped (`Unwanted`), and
 // asked for again if its card comes back.
 const wanting = new Map<string, number>()
 function want(key: string) {
@@ -62,7 +64,38 @@ function ranksChanged() {
   }, Math.max(0, rankedAt + 1000 - Date.now()))
 }
 
-function load(id: number, hours: number) {
+type RawPingAnswer = {
+  records?: { task_id?: number; time?: string; value?: number }[]
+  tasks?: { id?: number; name?: string; loss?: number }[]
+}
+
+/** Turns Komari's ping records + task summary into the shape probeLines draws. */
+export function adaptPing(answer: RawPingAnswer | null | undefined): PingData {
+  const tasks = Array.isArray(answer?.tasks) ? answer.tasks : []
+  const ping: PingPoint[] = []
+  const present = new Set<number>()
+  for (const r of answer?.records ?? []) {
+    if (typeof r.task_id !== "number") continue
+    const at = r.time ? parseTime(r.time) : NaN
+    if (!Number.isFinite(at)) continue
+    const value = typeof r.value === "number" && Number.isFinite(r.value) ? r.value : -1
+    ping.push({ task_id: r.task_id, ts: at / 1000, latency: value < 0 ? null : value })
+    present.add(r.task_id)
+  }
+  ping.sort((a, b) => a.ts - b.ts)
+  // Tasks with no sample in the window are left out, so a quiet node hides its
+  // strip instead of showing empty rows.
+  const probes: Record<string, string> = {}
+  const loss: Record<string, number> = {}
+  for (const t of tasks) {
+    if (typeof t.id !== "number" || !present.has(t.id)) continue
+    probes[t.id] = t.name || `探测 ${t.id}`
+    loss[t.id] = typeof t.loss === "number" && Number.isFinite(t.loss) ? t.loss : 0
+  }
+  return { ping, probes, loss }
+}
+
+function load(id: string, hours: number) {
   const key = `${id}:${hours}`
   const have = cache.get(key)
   if (inflight.has(key) || (have && Date.now() - have.at < FRESH)) return
@@ -73,8 +106,12 @@ function load(id: number, hours: number) {
     listeners.get(key)?.forEach((fn) => fn())
     ranksChanged()
   }
-  history<PingData>(`/nodes/${id}/metrics?series=ping&hours=${hours}&points=${SLOTS * 2}`, { wanted: () => wanting.has(key) })
-    .then((data) => done({ data, at: Date.now(), failed: false }))
+  rpcHistory<RawPingAnswer>(
+    "common:getRecords",
+    { type: "ping", uuid: id, hours: Math.max(1, Math.round(hours)), maxCount: SLOTS * 18 },
+    { wanted: () => wanting.has(key) },
+  )
+    .then((answer) => done({ data: adaptPing(answer), at: Date.now(), failed: false }))
     .catch((e: unknown) => {
       if (e instanceof Unwanted) inflight.delete(key)
       // A failure is kept a quarter as long, and what came before stays shown.
@@ -86,7 +123,7 @@ function load(id: number, hours: number) {
  * The latency history of node `id`, asked for while `active` and refreshed each
  * minute. Pauses while the tab is hidden and catches up immediately on return.
  */
-export function useNodePing(id: number, hours: number, active: boolean): Entry | undefined {
+export function useNodePing(id: string, hours: number, active: boolean): Entry | undefined {
   const key = `${id}:${hours}`
   const entry = useSyncExternalStore(
     (notify) => {
@@ -119,7 +156,7 @@ export function useNodePing(id: number, hours: number, active: boolean): Entry |
  * Mean latest round trip (ms) per node for latency sorting, or Infinity when
  * every chosen probe timed out. Idle (zero subscriptions / fetches) unless `active`.
  */
-export function usePingRanks(ids: number[], active: boolean, settings: PingSettings): ReadonlyMap<number, number | null> {
+export function usePingRanks(ids: string[], active: boolean, settings: PingSettings): ReadonlyMap<string, number | null> {
   const { show, probes, hours } = settings
   const enabled = active && show
   const version = useSyncExternalStore(
@@ -133,10 +170,11 @@ export function usePingRanks(ids: number[], active: boolean, settings: PingSetti
   const idsKey = enabled ? ids.join(",") : ""
   useEffect(() => {
     if (!enabled || !idsKey) return
-    const unwant = idsKey.split(",").map((raw) => want(`${raw}:${hours}`))
+    const rawIds = idsKey.split(",")
+    const unwant = rawIds.map((id) => want(`${id}:${hours}`))
     const loadAll = () => {
       if (document.hidden) return
-      for (const raw of idsKey.split(",")) load(Number(raw), hours)
+      for (const id of rawIds) load(id, hours)
     }
     loadAll()
     const timer = setInterval(loadAll, FRESH / 2)
@@ -152,9 +190,8 @@ export function usePingRanks(ids: number[], active: boolean, settings: PingSetti
     if (!enabled || !idsKey) return EMPTY_RANKS
     // `version` forces recalculation whenever any cached probe entry settles.
     void version
-    const map = new Map<number, number | null>()
-    for (const raw of idsKey.split(",")) {
-      const id = Number(raw)
+    const map = new Map<string, number | null>()
+    for (const id of idsKey.split(",")) {
       const entry = cache.get(`${id}:${hours}`)
       const lines = probeLines(entry?.data, probes, hours)
       if (!lines.length) continue
@@ -298,7 +335,7 @@ function ProbeRow({ line, hours }: { line: ProbeLine; hours: number }) {
   )
 }
 
-export type OpenNode = (id: number, tab?: "resources" | "latency") => void
+export type OpenNode = (id: string, tab?: "resources" | "latency") => void
 
 // One shared observer for every card and table row on the page, instead of
 // allocating a separate IntersectionObserver per node while scrolling.
@@ -326,7 +363,7 @@ function observeNear(el: Element, onChange: (near: boolean) => void): () => void
  * nothing for a node without probes, and keeps its height while it loads so
  * the card does not grow under the reader. Clicking opens the latency tab.
  */
-export const CardPing = memo(function CardPing({ id, onOpen }: { id: number; onOpen?: OpenNode }) {
+export const CardPing = memo(function CardPing({ id, onOpen }: { id: string; onOpen?: OpenNode }) {
   const { show, probes, hours } = useContext(PingConfig)
   const box = useRef<HTMLDivElement>(null)
   const [near, setNear] = useState(false)
@@ -384,7 +421,7 @@ export const CardPing = memo(function CardPing({ id, onOpen }: { id: number; onO
  * A table row's latency cell: the chosen probes' latest round trips on one
  * line, their names beneath. Asks once the row nears the screen.
  */
-export const PingCell = memo(function PingCell({ id, onOpen }: { id: number; onOpen?: OpenNode }) {
+export const PingCell = memo(function PingCell({ id, onOpen }: { id: string; onOpen?: OpenNode }) {
   const { show, probes, hours } = useContext(PingConfig)
   const box = useRef<HTMLDivElement>(null)
   const [near, setNear] = useState(false)
@@ -473,7 +510,7 @@ export function PingSummaryLines({ lines, onClick, onIntent }: { lines: ProbeLin
 }
 
 /** A node page's one-line summary: each chosen probe's latest round trip. */
-export function PingSummary({ id, onClick }: { id: number; onClick?: () => void }) {
+export function PingSummary({ id, onClick }: { id: string; onClick?: () => void }) {
   const { show, probes, hours } = useContext(PingConfig)
   const entry = useNodePing(id, hours, show)
   const lines = useMemo(

@@ -2,16 +2,24 @@
 // the two currencies this theme counts in: renminbi and US dollars. Kept free
 // of imports so `npm test` can run it under Node as it stands.
 
-type Priced = { price: number; currency: string; billing_cycle: string }
+type Priced = { price: number; currency: string; billing_cycle: number }
 
-// Hub 1.3.0 and earlier store only these names; later hubs store any other
-// length as `<n>m`.
-const NAMED: Record<string, number> = { monthly: 1, quarterly: 3, semiannual: 6, yearly: 12, biennial: 24, triennial: 36 }
-
-/** Months in a billing cycle: 0 for a one-off purchase, NaN for a value this theme does not know. */
-export function cycleMonths(cycle: string): number {
-  if (cycle === "once") return 0
-  return NAMED[cycle] ?? Number(/^(\d+)m$/.exec(cycle)?.[1])
+/**
+ * Months a billing cycle buys. Komari stores the cycle in days: known plan
+ * lengths are calendar months (a year is 12 months), everything else is taken
+ * as 30 days to the month; -1 is a one-off purchase, and 0/unknown is NaN.
+ */
+export function cycleMonths(days: number): number {
+  if (days === -1) return 0
+  if (!Number.isFinite(days) || days <= 0) return NaN
+  if (days >= 27 && days <= 32) return 1
+  if (days >= 87 && days <= 95) return 3
+  if (days >= 175 && days <= 185) return 6
+  if (days >= 360 && days <= 370) return 12
+  if (days >= 720 && days <= 750) return 24
+  if (days >= 1080 && days <= 1150) return 36
+  if (days >= 1800 && days <= 1850) return 60
+  return days / 30
 }
 
 /**
@@ -29,9 +37,9 @@ const DAYS_PER_MONTH = 365.25 / 12
 
 /**
  * The share of the current price that the days until expiry are worth: what the
- * node would fetch if its remaining term were sold on. `days` is the hub's count
- * (`expires_in`). null where there is nothing to prorate -- no price, a one-off
- * purchase, no expiry date -- and once the term has run out.
+ * node would fetch if its remaining term were sold on. null where there is
+ * nothing to prorate -- no price, a one-off purchase, no expiry date -- and once
+ * the term has run out.
  *
  * Not capped at the price: a monthly plan paid a year ahead is worth twelve of
  * its months.
@@ -40,6 +48,40 @@ export function remaining(node: Priced, days: number | null | undefined): number
   const months = cycleMonths(node.billing_cycle)
   if (!(node.price > 0) || !(months > 0) || days == null || !(days > 0)) return null
   return (node.price * days) / (months * DAYS_PER_MONTH)
+}
+
+/**
+ * Komari lets an operator type a currency as a symbol or a code ("￥", "$",
+ * "HK$", "CNY", "USD", …). Normalised to ISO 4217 so conversion and Intl money
+ * formatting agree; null for a label with no known ISO code.
+ */
+const SYMBOL_TO_ISO: Record<string, string> = {
+  $: "USD", "US$": "USD", USD: "USD",
+  "¥": "CNY", "￥": "CNY", RMB: "CNY", CNY: "CNY", "CN¥": "CNY", "CN￥": "CNY", 元: "CNY",
+  "€": "EUR", EUR: "EUR",
+  "£": "GBP", GBP: "GBP",
+  "HK$": "HKD", HKD: "HKD",
+  "NT$": "TWD", TWD: "TWD",
+  "JP¥": "JPY", "JP￥": "JPY", JPY: "JPY", 円: "JPY",
+  "S$": "SGD", SGD: "SGD",
+  "C$": "CAD", "CA$": "CAD", CAD: "CAD",
+  "A$": "AUD", "AU$": "AUD", AUD: "AUD",
+  "NZ$": "NZD", NZD: "NZD",
+  "₩": "KRW", KRW: "KRW",
+  "₽": "RUB", RUB: "RUB",
+  "₺": "TRY", TRY: "TRY",
+  "₹": "INR", INR: "INR",
+  RM: "MYR", MYR: "MYR",
+  "฿": "THB", THB: "THB",
+  "₫": "VND", VND: "VND",
+  RP: "IDR", IDR: "IDR",
+}
+
+export function resolveCurrencyISO(raw: string | null | undefined): string | null {
+  const text = (raw ?? "").trim()
+  if (!text) return "USD"
+  const upper = text.toUpperCase()
+  return SYMBOL_TO_ISO[text] ?? SYMBOL_TO_ISO[upper] ?? (/^[A-Z]{3}$/.test(upper) ? upper : null)
 }
 
 /**

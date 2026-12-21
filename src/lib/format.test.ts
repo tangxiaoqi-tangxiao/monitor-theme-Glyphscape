@@ -203,8 +203,8 @@ eq(uptime(2 * 86400 + 5 * 3600), "2 天 5 小时", "超过一天不再写分钟"
   eq(despike([180, 181, 180, 180, 181, 180, 180]), [180, 181, 180, 180, 181, 180, 180], "1 ms 抖动原样保留")
 }
 
-// 旧 hub 存名称，新 hub 把其余长度存成 `<n>m`；两种写法同一个长度读法一致。
-eq(["yearly", "12m", "60m", "18m", "once", "weekly"].map(cycle), ["年付", "年付", "5 年付", "18 个月付", "一次性", "weekly"], "付款周期")
+// Komari's billing_cycle is in days; cycle names a plan by its length.
+eq([365, 30, 730, 60, -1, 0].map(cycle), ["年付", "月付", "两年付", "60 天", "一次性", "一次性"], "付款周期")
 
 // money: zh-CN whatever the browser's language, so US$ stands apart from HK$
 // and JP¥ from ¥; a code Intl refuses is shown rather than thrown.

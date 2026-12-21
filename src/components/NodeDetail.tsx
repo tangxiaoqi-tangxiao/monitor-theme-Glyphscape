@@ -7,12 +7,12 @@ import { ResourceCharts, ResourceSkeleton } from "@/components/detail/ResourceCh
 import {
   CHART_MARGIN, isDense, PALETTE, pct, Placeholder, RING, Swatch, axisWidth, binaryAxis, useNarrow,
 } from "@/components/detail/chart"
-import { history, Unwanted, type Node } from "@/lib/api"
+import { Unwanted, type Node } from "@/lib/api"
 import { PingConfig, PingSummaryLines, probeLines, useNodePing } from "@/components/CardPing"
 import { convert, remaining, type Rates } from "@/lib/cost"
 import {
   acquireDetailHistory, cancelIntentPrefetch, EMPTY_HISTORY, estimateDetailPoints, onIntentDown, onIntentEnter,
-  peekHistoryCache, prefetchDetailHistory, readHistoryCache, writeHistoryCache,
+  peekHistoryCache, prefetchDetailHistory, readHistoryCache, requestDetailHistory, writeHistoryCache,
   type DetailHistory, type DetailPingPoint, type DetailPoint, type DetailTabKey, type LoadedDetail,
 } from "@/lib/detail-cache"
 import {
@@ -20,6 +20,7 @@ import {
   RATE_FLOOR, sinceSeen, snugRateAxis, trafficBytes, windows, withGaps,
 } from "@/lib/format"
 import { monthUsage, trafficReset } from "@/lib/traffic"
+import { fetchDayTraffic } from "@/lib/day-traffic"
 
 const TABS = [
   { key: "resources", label: "资源" },
@@ -122,8 +123,8 @@ function Facts({ title, children }: { title: string; children: React.ReactNode }
 // The series of a resource row a dot can mark, by key.
 const RESOURCE_KEYS = ["cpu", "mem_used", "swap_used", "rx", "tx", "disk_used", "tcp", "udp", "procs"] as const
 
-type NodeChartsProps = {
-  nodeId: number
+export type NodeChartsProps = {
+  nodeId: string
   online: boolean
   goneSeconds: number
   memTotal: number
@@ -309,11 +310,7 @@ const NodeCharts = memo(function NodeCharts({
       req = acquired.promise
     } else {
       const points = estimateDetailPoints(tab, hours, across)
-      const series = tab === "latency" ? "ping" : "metrics"
-      req = history<DetailHistory>(
-        `/nodes/${nodeId}/metrics?hours=${hours}&points=${points}&series=${series}`,
-        { rank: "high", wanted: () => active },
-      )
+      req = requestDetailHistory(nodeId, tab, hours, points, { rank: "high", wanted: () => active })
     }
     req
       .then((next) => settle(next))
@@ -517,16 +514,22 @@ const NodeCharts = memo(function NodeCharts({
   )
 
   const slicesMax = narrow ? UPTIME_SLICES_NARROW : UPTIME_SLICES
+  // Komari history has no per-bucket "minutes reported" field; each load
+  // record that exists is a bucket the node reported in, and a missing bucket
+  // inside the span (or trailing while offline) is time it was gone. A node's
+  // span starts at its first record in the window (grey before that), as the
+  // strip's original design did with the hub's minute counts.
   const availability = useMemo(() => {
     const rows = data?.metrics
-    if (!step || !rows || rows.length < 3 || rows.some((r) => r.minutes === undefined)) return null
+    if (!step || !rows || rows.length < 3) return null
     const first = rows[0].ts
-    const buckets = Math.round((rows[rows.length - 1].ts - first) / step) + (online ? 0 : 1 + gone)
+    const trailing = online ? 0 : gone
+    const buckets = Math.round((rows[rows.length - 1].ts - first) / step) + 1 + trailing
     if (buckets < 2) return null
     const share = new Float64Array(buckets)
     for (const r of rows) {
       const i = Math.round((r.ts - first) / step)
-      if (i >= 0 && i < buckets) share[i] = Math.min(1, (r.minutes! * 60) / step)
+      if (i >= 0 && i < buckets) share[i] = 1
     }
     const [from, to] = resourceWindow
     const count = Math.max(1, Math.min(slicesMax, Math.round((to - from) / 1_000 / step)))
@@ -879,7 +882,7 @@ export function NodeDetail({ node, historyDays, price, rates, primary, tab: cont
   onTab?: (tab: TabKey) => void
 }) {
   const [localTab, setLocalTab] = useState<TabKey>(controlledTab ?? "resources")
-  const [tabSwitchedFor, setTabSwitchedFor] = useState<number | null>(null)
+  const [tabSwitchedFor, setTabSwitchedFor] = useState<string | null>(null)
   const tab = controlledTab ?? localTab
   const nodeId = node.id
   const setTab = useCallback((next: TabKey) => {
@@ -905,9 +908,8 @@ export function NodeDetail({ node, historyDays, price, rates, primary, tab: cont
   const reset = trafficReset(node)
   const resetTip = reset
     ? [
-        `本周期始于 ${reset.periodStart}`,
-        `下次重置 ${reset.nextDate}`,
-        reset.zone ? `计费时区 ${reset.zone}` : "",
+        reset.periodStart ? `本周期始于 ${reset.periodStart}` : "",
+        `下次重置 ${reset.nextDate} ${reset.clock}`,
       ].filter(Boolean).join(" · ")
     : undefined
   // The latest round trip to each chosen probe, a line among the facts; the
@@ -918,6 +920,41 @@ export function NodeDetail({ node, historyDays, price, rates, primary, tab: cont
     () => (pingSettings.show ? probeLines(pingEntry?.data, pingSettings.probes, pingSettings.hours) : []),
     [pingSettings.show, pingEntry?.data, pingSettings.probes, pingSettings.hours],
   )
+  // Today's traffic is not in Komari's live status; it is the counter delta
+  // over today's network history, refreshed once a minute while the page is visible.
+  const [dayTraffic, setDayTraffic] = useState<{ node: string; rx: number; tx: number; failed?: boolean } | null>(null)
+  useEffect(() => {
+    let alive = true
+    const load = () => {
+      fetchDayTraffic(node.id)
+        .then((value) => {
+          if (!alive) return
+          setDayTraffic(value ? { node: node.id, ...value } : { node: node.id, rx: 0, tx: 0, failed: true })
+        })
+        .catch(() => {
+          if (alive) setDayTraffic({ node: node.id, rx: 0, tx: 0, failed: true })
+        })
+    }
+    load()
+    const timer = setInterval(() => {
+      if (!document.hidden) load()
+    }, 60_000)
+    const onVisible = () => {
+      if (!document.hidden) load()
+    }
+    document.addEventListener("visibilitychange", onVisible)
+    return () => {
+      alive = false
+      clearInterval(timer)
+      document.removeEventListener("visibilitychange", onVisible)
+    }
+  }, [node.id])
+  const today = dayTraffic && dayTraffic.node === node.id ? dayTraffic : null
+  const todayValue = !today
+    ? "…"
+    : today.failed
+      ? "—"
+      : `↓ ${trafficBytes(today.rx, node.traffic_base)} · ↑ ${trafficBytes(today.tx, node.traffic_base)}`
   const warmLatencyTab = useCallback(() => {
     void prefetchDetailHistory(nodeId, "latency", 6)
   }, [nodeId])
@@ -981,7 +1018,7 @@ export function NodeDetail({ node, historyDays, price, rates, primary, tab: cont
       </Facts>
       <div className="min-w-0 space-y-6">
       <Facts title="流量">
-        <Fact label="今日流量" value={`↓ ${trafficBytes(node.day_rx, node.traffic_base)} · ↑ ${trafficBytes(node.day_tx, node.traffic_base)}`} />
+        <Fact label="今日流量" value={todayValue} />
         <Fact
           label="本期流量"
           value={[
@@ -997,15 +1034,15 @@ export function NodeDetail({ node, historyDays, price, rates, primary, tab: cont
             reset ? (
               <span data-tip={resetTip}>
                 {parts(
-                  reset.rule,
-                  reset.nextDate,
-                  reset.days === 0 ? "今天" : reset.days !== null ? `剩 ${reset.days} 天` : null,
+                  `下次重置 ${reset.nextDate} ${reset.clock}`,
+                  reset.days === null ? null : reset.days < 0 ? "待刷新" : reset.days === 0 ? "今天" : `剩 ${reset.days} 天`,
+                  reset.periodStart ? `周期始于 ${reset.periodStart}` : null,
                 )}
               </span>
             ) : null
           }
         />
-        <Fact label="累计流量" value={`↓ ${trafficBytes(node.total_rx, node.traffic_base)} · ↑ ${trafficBytes(node.total_tx, node.traffic_base)}`} />
+        <Fact label="本周期上下行" value={`↓ ${trafficBytes(node.total_rx, node.traffic_base)} · ↑ ${trafficBytes(node.total_tx, node.traffic_base)}`} />
         <Fact label="延迟" value={pingNow} />
       </Facts>
       <Facts title={price ? "费用" : "到期"}>
@@ -1059,4 +1096,4 @@ export function NodeDetail({ node, historyDays, price, rates, primary, tab: cont
 }
 
 /** How a plan counts traffic against its quota. */
-const TRAFFIC_MODES: Record<string, string> = { sum: "双向", up: "仅上行", down: "仅下行", max: "上下行取大" }
+const TRAFFIC_MODES: Record<string, string> = { sum: "双向合计", up: "仅上行", down: "仅下行", max: "上下行取大", min: "上下行取小" }
