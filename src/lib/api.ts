@@ -682,6 +682,9 @@ export function useNodes(active = true) {
       const safe = reuseNodes(previous, safeNodes(list))
       previous = new Map(safe.map((n) => [n.id, n]))
       const now = Date.now()
+      // Every push feeds the throughput line, not only the first one: the
+      // summary's live figures and ten-minute curve read the newest entry here.
+      sample(safe, now)
       if (gap) {
         gap = false
         void backfill(safe.filter((n) => n.online && n.metrics).map((n) => n.id), now - SPEED_WINDOW, now)

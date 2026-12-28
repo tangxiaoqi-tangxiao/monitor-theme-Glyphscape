@@ -15,7 +15,7 @@ import { cn } from "@/lib/utils"
  *
  * One `common:getRecords` query per node and window, queued with every other
  * history query (`rpcHistory` in api.ts), asked only once the card is on screen,
- * kept a minute, and shared by the card and the page.
+ * kept two seconds, and shared by the card and the page.
  */
 
 type PingPoint = { task_id: number; ts: number; latency: number | null; loss?: number }
@@ -26,8 +26,12 @@ export const PingConfig = createContext<PingSettings>({ show: false, probes: "",
 
 /** How many blocks the strip is drawn in. */
 const SLOTS = 30
-/** How long an answer is kept before the card asks again. */
-const FRESH = 60_000
+/**
+ * Live ping records are re-read with the live status: every two seconds, the
+ * same cadence as the node cards' figures. The card only asks while it is near
+ * the screen, so off-screen cards keep costing nothing.
+ */
+const FRESH = 2_000
 
 type Entry = { data: PingData | null; at: number; failed: boolean }
 const cache = new Map<string, Entry>()
@@ -120,8 +124,9 @@ function load(id: string, hours: number) {
 }
 
 /**
- * The latency history of node `id`, asked for while `active` and refreshed each
- * minute. Pauses while the tab is hidden and catches up immediately on return.
+ * The latency history of node `id`, asked for while `active` and refreshed
+ * every two seconds. Pauses while the tab is hidden and catches up immediately
+ * on return.
  */
 export function useNodePing(id: string, hours: number, active: boolean): Entry | undefined {
   const key = `${id}:${hours}`
