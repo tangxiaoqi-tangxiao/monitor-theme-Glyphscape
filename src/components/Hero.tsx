@@ -120,7 +120,7 @@ const Wake = memo(function Wake({ series }: { series: { at: number; rx: number; 
         round2(Math.max(0, 100 - ((end - s.at) / SPEED_WINDOW) * 100)),
         round2(38 - (pick(s) / top) * 34),
       ])
-    // Through every point, as a Catmull-Rom spline turned to cubic Béziers,
+    // Through every point, as a Catmull-Rom spline turned to cubic B茅ziers,
     // with each control point held within the band so the curve never dips
     // below zero or overshoots the peak between two samples.
     const curve = (p: P) => {
@@ -224,13 +224,16 @@ function Overview({ nodes, cost, rates, primary, onOpen, onPrefetch }: {
   onOpen?: (id: string) => void
   onPrefetch?: () => void
 }) {
-  const online = nodes.filter((n) => n.online)
-  const offline = nodes.filter((n) => !n.online && deployed(n))
+  // The history is read during render; the backfill that lands behind the first
+  // paint bumps `speedTick`, and the summary redraws from the fresh history.
+  const liveNodes = nodes
+  const online = liveNodes.filter((n) => n.online)
+  const offline = liveNodes.filter((n) => !n.online && deployed(n))
   // Komari reports bytes in binary units.
   const trafficBase = 1024
-  const add = (pick: (n: Node) => number) => nodes.reduce((total, n) => total + pick(n), 0)
+  const add = (pick: (n: Node) => number) => liveNodes.reduce((total, n) => total + pick(n), 0)
   // Summed once, for the live figures and for the line beneath them.
-  const history = throughput(nodes.map((n) => n.id))
+  const history = throughput(liveNodes.map((n) => n.id))
   const now = history.at(-1) ?? { rx: 0, tx: 0 }
   const busiest = online.reduce<Node | null>(
     (top, n) => (n.metrics && (!top || n.metrics.cpu > top.metrics!.cpu) ? n : top),
@@ -244,15 +247,15 @@ function Overview({ nodes, cost, rates, primary, onOpen, onPrefetch }: {
     }
   }, [busiestId])
 
-  const spend = sum(nodes.flatMap((n) => {
+  const spend = sum(liveNodes.flatMap((n) => {
     const amount = monthly(n)
     return amount === null ? [] : [{ amount, currency: n.currency }]
   }), rates)
-  const left = sum(nodes.flatMap((n) => {
+  const left = sum(liveNodes.flatMap((n) => {
     const amount = remaining(n, daysLeft(n))
     return amount === null ? [] : [{ amount, currency: n.currency }]
   }), rates)
-  const next = nodes
+  const next = liveNodes
     .flatMap((n) => {
       const days = daysLeft(n)
       return days === null ? [] : [{ node: n, days }]
@@ -268,10 +271,9 @@ function Overview({ nodes, cost, rates, primary, onOpen, onPrefetch }: {
     <div data-pond-avoid="" data-pond-dim="box" data-sky-dim="" className="min-w-0">
       <p className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm text-muted-foreground">
         <span className="inline-flex h-7 items-center gap-2 rounded-full border bg-card/80 px-3 shadow-xs">
-          <span className={cn("size-2 rounded-full", offline.length ? "bg-hot" : "bg-online")} />
           <span>
             <span className="tnum text-foreground">{online.length}</span>
-            <span className="tnum"> / {nodes.length}</span> 台在线
+            <span className="tnum"> / {liveNodes.length}</span> 台在线
             {offline.length > 0 && <span className="text-hot"> · {offline.length} 台离线</span>}
           </span>
         </span>
@@ -400,6 +402,8 @@ export const Hero = memo(function Hero({ nodes, scope, region, onRegion, onOpen,
   cost: boolean
   rates: Rates
   primary: "CNY" | "USD"
+  /** Bumped by `useNodes` when the throughput history moves, so the overview redraws. */
+  speedTick: number
 }) {
   const showGlobe = globe && scope.some((n) => n.country)
   if (!summary && !showGlobe) return <div className="h-24" />

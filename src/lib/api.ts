@@ -1,4 +1,4 @@
-import { startTransition, useEffect, useState } from "react"
+import { startTransition, useEffect, useReducer, useState } from "react"
 
 import { readNodesSnapshot, recordNodesSnapshot } from "./admin.ts"
 import { resolveCountry } from "./countries.ts"
@@ -222,6 +222,17 @@ function trimSpeeds(now: number) {
   while (speedHistory.length && speedHistory[0].at < now - SPEED_WINDOW) speedHistory.shift()
 }
 
+/**
+ * Throughput snapshots that changed since the last call, so the summary can
+ * redraw when the history moves without being rebuilt from `nodes` (the backfill
+ * filling what came before the page opened, a sample too small for the cards to
+ * change). Read after a render that already drew the current history.
+ */
+let historyVersion = 0
+export function speedVersion(): number {
+  return historyVersion
+}
+
 export function sample(nodes: Node[], at = Date.now()) {
   const speeds: Speeds = new Map()
   for (const n of nodes) {
@@ -229,6 +240,7 @@ export function sample(nodes: Node[], at = Date.now()) {
   }
   speedHistory.push({ at, speeds })
   trimSpeeds(at)
+  historyVersion++
 }
 
 /** The throughput line of the nodes `ids`: their sum in each entry kept, with its time. */
@@ -578,6 +590,7 @@ async function fill(ids: string[], from: number, to: number) {
   for (const [at, speeds] of filled) speedHistory.push({ at, speeds })
   speedHistory.sort((a, b) => a.at - b.at)
   trimSpeeds(Date.now())
+  historyVersion++
 }
 
 /** A malformed report must not remove every other node from the page. */
@@ -652,16 +665,19 @@ export function useNodes(active = true) {
     return safe
   })
   const [error, setError] = useState<string | null>(null)
+  const [version, pushHistory] = useReducer((n: number) => n + 1, 0)
 
   useEffect(() => {
     if (!active) return
     let disposed = false
     let timer: ReturnType<typeof setTimeout> | undefined
+    let fillTimer: ReturnType<typeof setTimeout> | undefined
     let running = false
     let clients: ClientJson[] | null = null
     let polls = 0
     let gap = true
     let previous = new Map<string, Node>()
+    let live: Node[] = []
     let saved = false
     let unsaved: Node[] | null = null
 
@@ -678,22 +694,42 @@ export function useNodes(active = true) {
       unsaved = null
     }
 
+    let filling = false
+    const refill = () => {
+      // A group or region narrows what is drawn; the fill is the whole fleet's,
+      // fetched once the overview is up rather than for one line at the start,
+      // so the usual hub history lands behind the first paint instead of holding
+      // the page on a skeleton.
+      if (filling || disposed) return
+      filling = true
+      const now = Date.now()
+      void backfill(live.map((n) => n.id), now - SPEED_WINDOW, now).finally(() => {
+        if (!disposed) pushHistory()
+      })
+    }
     const receive = (list: Node[]) => {
       const safe = reuseNodes(previous, safeNodes(list))
       previous = new Map(safe.map((n) => [n.id, n]))
+      live = safe
       const now = Date.now()
       // Every push feeds the throughput line, not only the first one: the
       // summary's live figures and ten-minute curve read the newest entry here.
       sample(safe, now)
       if (gap) {
         gap = false
-        void backfill(safe.filter((n) => n.online && n.metrics).map((n) => n.id), now - SPEED_WINDOW, now)
+        // The summary is committed first, then the history is filled in the
+        // background; the fill bumps `speedVersion` and the summary redraws.
+        clearTimeout(fillTimer)
+        fillTimer = setTimeout(refill, 250)
       }
       const accepted = safe
       // Not mid-way through a palette change, where a full re-render would stall it.
       whenStill("nodes", () => {
         if (disposed) return
-        startTransition(() => setNodes(accepted))
+        startTransition(() => {
+          setNodes(accepted)
+          pushHistory()
+        })
         setError(null)
       })
       record(accepted)
@@ -736,6 +772,7 @@ export function useNodes(active = true) {
     const onVisibility = () => {
       if (document.hidden) {
         clearTimeout(timer)
+        clearTimeout(fillTimer)
         save()
         gap = true
       } else {
@@ -752,11 +789,12 @@ export function useNodes(active = true) {
     return () => {
       disposed = true
       clearTimeout(timer)
+      clearTimeout(fillTimer)
       document.removeEventListener("visibilitychange", onVisibility)
       removeEventListener("pagehide", save)
       save()
     }
   }, [active])
 
-  return { nodes, error }
+  return { nodes, error, version }
 }

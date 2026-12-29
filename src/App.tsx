@@ -487,7 +487,7 @@ export default function App() {
   // Private sites close the public RPCs to guests: wait until the site info
   // says whether this visitor may read them instead of polling into 403s.
   const liveAllowed = !!me && !!site && !(site.private_site && !me.logged_in)
-  const { nodes, error } = useNodes(liveAllowed)
+  const { nodes, error, version: speedTick } = useNodes(liveAllowed)
   // What the list is narrowed to, held here so it survives a visit to a node's
   // page. The order is the visitor's preference and outlives the tab.
   const [filters, setFilters] = useState<Filters>(() => {
@@ -701,6 +701,7 @@ export default function App() {
             cost={settings.show_price && settings.show_cost && sorted.some((n) => n.price > 0)}
             rates={rates}
             primary={primary}
+            speedTick={speedTick}
           />
         )}
       </div>
